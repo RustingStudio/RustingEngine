@@ -26,6 +26,10 @@
       "mesh_renderer": null,
       "camera": null,
       "visible": null,
+      "physics_body": null,
+      "rigid_body": null,
+      "collider": null,
+      "collision_layers": null,
       "components": {}
     },
     {
@@ -39,8 +43,8 @@
           0.0
         ],
         "rotation": [
-          13.552598,
-          8.595233,
+          182.85861,
+          96.38307,
           0.0
         ],
         "scale": [
@@ -79,6 +83,10 @@
       },
       "camera": null,
       "visible": null,
+      "physics_body": null,
+      "rigid_body": null,
+      "collider": null,
+      "collision_layers": null,
       "components": {
         "rusting.demo.spin": "{\"speed\":[1.35,0.7]}"
       }
@@ -94,8 +102,8 @@
           0.0
         ],
         "rotation": [
-          108.59494,
-          150.48627,
+          152.48941,
+          363.68054,
           0.0
         ],
         "scale": [
@@ -134,6 +142,44 @@
       },
       "camera": null,
       "visible": null,
+      "physics_body": {
+        "simulation": "Gameplay",
+        "solver": "Full",
+        "custom_shader": null
+      },
+      "rigid_body": {
+        "kind": "Dynamic",
+        "mass": 1.0,
+        "linear_velocity": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "angular_velocity": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "gravity_scale": 1.0
+      },
+      "collider": {
+        "shape": {
+          "Box": {
+            "half_extents": [
+              0.5,
+              0.5,
+              0.5
+            ]
+          }
+        },
+        "friction": 0.5,
+        "restitution": 0.0,
+        "sensor": false
+      },
+      "collision_layers": {
+        "memberships": 4294967295,
+        "filters": 4294967295
+      },
       "components": {
         "rusting.demo.spin": "{\"speed\":[0.35,1.7]}"
       }
@@ -141,7 +187,7 @@
     {
       "id": "40000000-0000-4000-8000-000000000004",
       "parent": null,
-      "name": "Editor Camera",
+      "name": "Game Camera",
       "transform": {
         "position": [
           0.0,
@@ -169,9 +215,13 @@
           }
         },
         "active": true,
-        "priority": 100
+        "priority": 10
       },
       "visible": null,
+      "physics_body": null,
+      "rigid_body": null,
+      "collider": null,
+      "collision_layers": null,
       "components": {}
     }
   ]
