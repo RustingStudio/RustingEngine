@@ -88,7 +88,9 @@ pub struct RenderBenchmarkReport {
     /// Mean GPU time per pass, by pass label.
     pub gpu_passes_ms: Vec<(String, f64)>,
     /// Mean CPU time per frame phase: `fixed`, `update`, `post_update`,
-    /// `extract`, `prepare` and `record`.
+    /// `extract`, `prepare` and `record`, then `wait` (submit and fence
+    /// wait, which covers the GPU work) and `untimed` (the rest of the
+    /// frame time, such as camera screens).
     #[serde(default)]
     pub cpu_phases_ms: Vec<(String, f64)>,
     pub draws: u32,
@@ -276,17 +278,19 @@ impl RenderBenchmarkReport {
 }
 
 /// Names of [`RenderBenchmarkReport::cpu_phases_ms`], in frame order.
-const CPU_PHASES: [&str; 6] = [
+const CPU_PHASES: [&str; 8] = [
     "fixed",
     "update",
     "post_update",
     "extract",
     "prepare",
     "record",
+    "wait",
+    "untimed",
 ];
 
-/// `timings` in the order of [`CPU_PHASES`].
-fn cpu_phases(timings: &CpuFrameTimings) -> [Duration; CPU_PHASES.len()] {
+/// `timings` in the order of [`CPU_PHASES`], without `wait` and `untimed`.
+fn cpu_phases(timings: &CpuFrameTimings) -> [Duration; 6] {
     [
         timings.physics,
         timings.update,
@@ -402,7 +406,7 @@ pub fn run_render_benchmark_with(
                 extent,
             )
             .map_err(|error| format!("frame {frame} screens: {error}"))?;
-        renderer
+        let rendered = renderer
             .render(
                 screens,
                 target.clone(),
@@ -411,21 +415,29 @@ pub fn run_render_benchmark_with(
                 world.resource::<RenderWorld>(),
                 world.resource::<AssetServer>(),
             )
-            .map_err(|error| format!("frame {frame} render: {error}"))?
+            .map_err(|error| format!("frame {frame} render: {error}"))?;
+        let waiting = Instant::now();
+        rendered
             .then_signal_fence_and_flush()
             .map_err(|error| format!("frame {frame} submit: {error}"))?
             .wait(None)
             .map_err(|error| format!("frame {frame} wait: {error}"))?;
-        frame_times.push(start.elapsed());
+        let wait = waiting.elapsed();
+        let frame_time = start.elapsed();
+        frame_times.push(frame_time);
 
         let mut cpu = *app.world().resource::<CpuFrameTimings>();
         renderer.write_cpu_timings(&mut cpu);
         cpu_times.push(
             cpu.physics + cpu.extraction + cpu.preparation + cpu.recording,
         );
-        for (total, time) in phases.iter_mut().zip(cpu_phases(&cpu)) {
+        let timed = cpu_phases(&cpu);
+        for (total, time) in phases.iter_mut().zip(timed) {
             *total += time;
         }
+        phases[6] += wait;
+        phases[7] +=
+            frame_time.saturating_sub(wait + timed.iter().sum::<Duration>());
         // Pass times lag a frame or two; each completed frame counts once
         // it is read, so the samples cover all but the last frames.
         let gpu = renderer.gpu_pass_times();
@@ -612,5 +624,12 @@ mod tests {
                 assert!(*ms > 0.0, "{name}: {:?}", report.cpu_phases_ms);
             }
         }
+        // The phases, the wait and the untimed rest make up the frame.
+        let sum: f64 = report.cpu_phases_ms.iter().map(|(_, ms)| ms).sum();
+        assert!(
+            (sum - report.frame_time.mean_ms).abs() < 0.01,
+            "{sum} vs {:?}",
+            report.frame_time
+        );
     }
 }
