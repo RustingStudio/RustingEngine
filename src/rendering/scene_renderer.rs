@@ -326,6 +326,8 @@ struct PendingPassTimes {
     passes: Vec<FramePass>,
     /// Part boundaries: pass, part opened there (`None` closes), query.
     marks: Vec<(FramePass, Option<&'static str>, u32)>,
+    /// Fixed ticks the frame's Physics pass simulated.
+    physics_ticks: u64,
 }
 
 /// A GPU-culled frame whose counts and time are read once it completes.
@@ -2033,6 +2035,9 @@ pub struct SceneRenderer {
     pending_pass_times: Vec<PendingPassTimes>,
     gpu_pass_times: GpuPassTimes,
     gpu_part_times: GpuPartTimes,
+    /// Physics pass time and fixed ticks of every completed frame since
+    /// [`Self::take_physics_tick_totals`].
+    physics_tick_totals: (Duration, u64),
     /// Force fields the scene vertex shaders lean foliage by (set 0
     /// binding 14), kept while they stay the same.
     lean_fields:
@@ -2436,6 +2441,7 @@ impl SceneRenderer {
             culling_stats: CullingStats::default(),
             pending_cull: Vec::new(),
             pending_pass_times: Vec::new(),
+            physics_tick_totals: (Duration::ZERO, 0),
             gpu_pass_times: GpuPassTimes::default(),
             gpu_part_times: GpuPartTimes::default(),
             lean_fields: None,
@@ -2478,6 +2484,15 @@ impl SceneRenderer {
     pub fn gpu_pass_times(&mut self) -> GpuPassTimes {
         self.collect_cull_readbacks();
         self.gpu_pass_times.clone()
+    }
+
+    /// Physics pass time and fixed ticks summed over every frame completed
+    /// since the last call, so time per tick does not depend on how many
+    /// frames ran no tick. Collects completed readbacks first, without
+    /// waiting. Zero without timestamps.
+    pub fn take_physics_tick_totals(&mut self) -> (Duration, u64) {
+        self.collect_cull_readbacks();
+        std::mem::take(&mut self.physics_tick_totals)
     }
 
     /// GPU time of parts of passes; see [`GpuPartTimes`]. Collects
@@ -2552,6 +2567,13 @@ impl SceneRenderer {
                 continue;
             }
             let pending = self.pending_pass_times.remove(index);
+            if let Some(time) = (pending.physics_ticks > 0)
+                .then(|| pass_time(&pending.pool, FramePass::Physics, period))
+                .flatten()
+            {
+                self.physics_tick_totals.0 += time;
+                self.physics_tick_totals.1 += pending.physics_ticks;
+            }
             self.gpu_part_times =
                 GpuPartTimes(part_times(&pending.pool, &pending.marks, period));
             self.gpu_pass_times = GpuPassTimes(
@@ -6217,6 +6239,7 @@ impl SceneRenderer {
                 pool,
                 passes: passes.passes,
                 marks: passes.marks,
+                physics_ticks: if physics_ran { steps } else { 0 },
             });
         }
         if path.on_gpu() {
@@ -18185,6 +18208,23 @@ mod tests {
             scene.renderer.capacity_diagnostics().physics_events_dropped,
             0
         );
+        // A frame without a tick adds no physics time; every completed
+        // tick counts once.
+        let before = scene.now();
+        scene
+            .render(before)
+            .then_signal_fence_and_flush()
+            .unwrap()
+            .wait(None)
+            .unwrap();
+        let (time, ticks) = scene.renderer.take_physics_tick_totals();
+        if scene.renderer.frame_contexts[0].timestamps.is_some() {
+            assert_eq!(ticks, FRAMES_IN_FLIGHT as u64 * 2);
+            assert!(time > Duration::ZERO);
+        } else {
+            assert_eq!((time, ticks), (Duration::ZERO, 0));
+        }
+        assert_eq!(scene.renderer.take_physics_tick_totals().1, 0);
     }
 
     #[test]

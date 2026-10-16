@@ -7,8 +7,11 @@
 //! Scenes: `falling`, `stacking`, `debris`, `mixed` (default); body count
 //! defaults to 10000. The layout comes from
 //! [`PhysicsBenchmark::bodies`], so every run starts from the same state.
-//! Prints the average frame time once per second; the editor profiler shows
-//! the per-pass GPU timings and physics traffic.
+//! Prints the average frame time once per second. Most frames run no
+//! physics tick at high frame rates, so for physics cost run with
+//! `RUSTING_PERF=1`: its line reports CPU fixed and GPU Physics time per
+//! tick. The editor profiler shows the per-pass GPU timings and physics
+//! traffic.
 
 use rusting_engine::prelude::*;
 use rusting_engine::runtime::{

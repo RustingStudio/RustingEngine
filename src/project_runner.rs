@@ -5135,6 +5135,8 @@ struct ProjectApplication {
     perf: Option<(Instant, u32)>,
     /// Time spent in `runtime.update` and in `render` since the last line.
     perf_spent: [std::time::Duration; 2],
+    /// CPU fixed-update time and fixed ticks since the last line.
+    perf_fixed: (std::time::Duration, u64),
     /// Each frame's length in milliseconds since the last line, and when
     /// the last frame ended.
     perf_frames: (Vec<f64>, Option<Instant>),
@@ -5190,6 +5192,7 @@ impl ProjectApplication {
             code_reload: None,
             perf: std::env::var_os(PERF_ENV).map(|_| (Instant::now(), 0)),
             perf_spent: [std::time::Duration::ZERO; 2],
+            perf_fixed: (std::time::Duration::ZERO, 0),
             perf_frames: (Vec::new(), None),
             input_latency: Default::default(),
             audio: crate::audio_output::AudioOutput::open(),
@@ -5299,6 +5302,7 @@ impl ProjectApplication {
             self.perf = Some((Instant::now(), 0));
             self.perf_frames = Default::default();
             self.perf_spent = Default::default();
+            self.perf_fixed = Default::default();
             self.input_latency = Default::default();
             world.insert_resource(crate::runtime::PerfOverlay("-- fps".into()));
         }
@@ -5360,6 +5364,20 @@ impl ProjectApplication {
         );
         for (pass, time) in &gpu.0 {
             line += &format!(" | {} {:.2}", pass.label(), ms(*time));
+        }
+        // Most frames run no tick at high frame rates, so physics is
+        // reported per tick rather than per frame.
+        let (gpu_physics, gpu_ticks) = renderer.take_physics_tick_totals();
+        let (cpu_fixed, cpu_ticks) = std::mem::take(&mut self.perf_fixed);
+        if cpu_ticks > 0 {
+            let per = |time: std::time::Duration, ticks: u64| {
+                ms(time) / ticks.max(1) as f64
+            };
+            line += &format!(
+                " | per tick: CPU fixed {:.2} GPU Physics {:.2} ms ({cpu_ticks} ticks, {gpu_ticks} timed)",
+                per(cpu_fixed, cpu_ticks),
+                per(gpu_physics, gpu_ticks),
+            );
         }
         line += &format!(
             " | draws {} dispatches {} triangles {}",
@@ -5569,6 +5587,15 @@ impl ApplicationHandler for ProjectApplication {
                 let updated = self.runtime.update(delta);
                 let update_time = update_start.elapsed();
                 self.perf_spent[0] += update_time;
+                if let Ok(report) = &updated {
+                    let cpu = self
+                        .runtime
+                        .world()
+                        .resource::<crate::runtime::CpuFrameTimings>()
+                        .physics;
+                    self.perf_fixed.0 += cpu;
+                    self.perf_fixed.1 += u64::from(report.fixed_steps);
+                }
                 if let Err(error) = updated {
                     eprintln!("runtime update failed: {error}");
                     event_loop.exit();
