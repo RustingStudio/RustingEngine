@@ -2,6 +2,8 @@
 
 ## [2.5.7] - 2026-10-16
 
+Needs `rusting-core` 0.3.0, which adds `RuntimeInput::scroll`, `record_scroll` and `cursor_capture_asked` and the `RenderSettings::max_texture_size` field (a new public field, so struct literals of `RenderSettings` need `..Default::default()`).
+
 ### Added
 
 - `rusting.wind` blows over the whole scene: foliage and swaying materials lean in it without a force field, physics bodies ignore it, and particles feel it times their emitter's new `wind_factor`.
