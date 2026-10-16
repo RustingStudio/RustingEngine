@@ -51,6 +51,7 @@ use vulkano::image::{
 use vulkano::instance::debug::DebugUtilsLabel;
 use vulkano::memory::allocator::{
     AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator,
+    Suballocator,
 };
 use vulkano::memory::MemoryHeapFlags;
 use vulkano::pipeline::compute::ComputePipelineCreateInfo;
@@ -283,7 +284,9 @@ pub struct RenderCounters {
     /// readback collected since the previous frame; 0 when each was
     /// collected before the next frame, or none completed.
     pub physics_readback_latency_frames: u32,
-    /// Device memory in the renderer's allocator pools, all memory types.
+    /// Bytes suballocated from the renderer's allocator pools, all memory
+    /// types. The pools reserve whole blocks (256 MiB and up), so the
+    /// device memory they hold is larger.
     // ponytail: vulkano does not track dedicated allocations (large
     // images) in its pools; count them at creation if they matter.
     pub gpu_memory_bytes: u64,
@@ -2531,7 +2534,10 @@ impl SceneRenderer {
             .pools()
             .iter()
             .flat_map(|pool| pool.blocks())
-            .map(|block| block.device_memory().allocation_size())
+            .map(|block| {
+                block.device_memory().allocation_size()
+                    - block.suballocator().free_size()
+            })
             .sum();
         RenderCounters {
             triangles: self.counters.triangles + self.gpu_culled_triangles,
@@ -17978,6 +17984,16 @@ mod tests {
         );
         assert!(counters.upload_bytes > 0, "{counters:?}");
         assert!(counters.gpu_memory_bytes > 0, "{counters:?}");
+        // In-use bytes, not the blocks the pools reserved.
+        let reserved: u64 = scene
+            .renderer
+            .memory_allocator
+            .pools()
+            .iter()
+            .flat_map(|pool| pool.blocks())
+            .map(|block| block.device_memory().allocation_size())
+            .sum();
+        assert!(counters.gpu_memory_bytes < reserved, "{counters:?}");
         let mut timings = CpuFrameTimings::default();
         scene.renderer.write_cpu_timings(&mut timings);
         assert!(timings.preparation > Duration::ZERO, "{timings:?}");
