@@ -22,6 +22,7 @@ use winit::keyboard::PhysicalKey;
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::rendering::frame_pacer::{select_present_mode, FramePacer};
+use crate::rendering::frame_passes::FramePass;
 use crate::rendering::render_scale::ScaledTarget;
 use crate::rendering::scene_renderer::SceneRenderer;
 use crate::rendering::swapchain::swapchain_format;
@@ -5372,8 +5373,15 @@ impl ProjectApplication {
             ms(cpu.recording),
             ms(gpu.total()),
         );
+        let parts = renderer.gpu_part_times();
         for (pass, time) in &gpu.0 {
             line += &format!(" | {} {:.2}", pass.label(), ms(*time));
+            // Physics dispatches, since one pass hides which one is slow.
+            if *pass == FramePass::Physics {
+                for (_, part, time) in parts.0.iter().filter(|p| p.0 == *pass) {
+                    line += &format!(" {part} {:.2}", ms(*time));
+                }
+            }
         }
         // Most frames run no tick at high frame rates, so physics is
         // reported per tick rather than per frame.
