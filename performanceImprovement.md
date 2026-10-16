@@ -316,7 +316,7 @@ known issue noted in its test.
     blocks, not use. Report the bytes actually allocated.
   - [x] **M2f** Print the slow-motion warning when the fixed tick hits the 8-step cap.
     It did not print at 100K.
-  - [ ] **M2g** Fix the stale `benchmarks/README.md`: it says 24 lights exceed Eco's
+  - [x] **M2g** Fix the stale `benchmarks/README.md`: it says 24 lights exceed Eco's
     budget (the budget is now 256) and lists 21 draws (Eco now makes 13).
   - [ ] **M2h** Recook `testGame/build/main.rscene.bin`, or make physics_bench stop
     loading testGame. Every run warns that the cooked file came from another
@@ -341,7 +341,8 @@ known issue noted in its test.
   - [ ] **M2n** render_bench enables `ext_debug_utils` in release whenever the driver
     has it (`rendering/mod.rs:228-243`). Turn it on only with the
     `validation` feature, so the bench measures what games run.
-  - M2f Done: `physics_bench falling 100000`, release, 40 s, `RUSTING_PERF=1`: before, no warning (frames of 218 ms run the 8-step cap, but CPU fixed is 18-19 ms, under the 133 ms simulated, so `slow` never held). After: `warning: frames run 8 fixed steps (CPU 19ms) and still fall behind the 133ms they simulate; the game now runs in slow motion.` printed once. The warning now also fires after 4 frames in a row that hit the cap with a step still owed; stepping is unchanged (the slow-motion clamp still needs slow CPU steps). Test `capped_frames_that_fall_behind_warn_even_with_fast_steps`: one hitch does not warn, sustained capped frames do. Log: `target/perf-loop/m2f-after.log`.
+  - M2g Done: `benchmarks/README.md` now says the 24 point lights fit every budget (Eco 256), adds v2.5.7 rows from sweep 1 (Eco 4.5/0.55/3.8 ms, High 6.1/0.68/4.8 ms, 0 dropped lights; 13 and 23 draws), keeps the v1.4.0 rows labelled as such (Eco then took 16 lights), documents the `times not compared` and `warning:` output from M2a, and says the stored baseline predates the current engine (M1 re-records it). Docs only; no code changed since the full check of b664a6d, and no test reads the README.
+ - M2f Done: `physics_bench falling 100000`, release, 40 s, `RUSTING_PERF=1`: before, no warning (frames of 218 ms run the 8-step cap, but CPU fixed is 18-19 ms, under the 133 ms simulated, so `slow` never held). After: `warning: frames run 8 fixed steps (CPU 19ms) and still fall behind the 133ms they simulate; the game now runs in slow motion.` printed once. The warning now also fires after 4 frames in a row that hit the cap with a step still owed; stepping is unchanged (the slow-motion clamp still needs slow CPU steps). Test `capped_frames_that_fall_behind_warn_even_with_fast_steps`: one hitch does not warn, sustained capped frames do. Log: `target/perf-loop/m2f-after.log`.
  - M2e Done: `render_bench eco` `gpu_memory_bytes` was 1073741824
     (1 GiB of reserved blocks) every run. After: 103.5 MiB suballocated,
     on Eco and High alike. Large images that get dedicated allocations are
@@ -1133,3 +1134,4 @@ The main thread spends its other samples in the NVIDIA driver's wait
 - 2026-10-16 20:00 M2e done (gpu_memory_bytes reports in-use bytes, 1 GiB to 103.5 MiB), commit follows 99c53cd; next M2f.
 - 2026-10-16 20:30 M2f done (slow-motion warning prints at 100K, where frames are GPU-bound), commit follows 19cf47c; discovery sweep next, then M2g.
 - 2026-10-16 21:00 Discovery sweep 1 (benchmarks plus Nsight on 50K bears): hot spots map to R13, S4, N7, T2, R2, N8; added P1 (cull counters read 0); next M2g.
+- 2026-10-16 21:15 M2g done (benchmarks/README.md current), commit follows a790e34; next M2h.
