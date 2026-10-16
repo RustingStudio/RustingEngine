@@ -312,7 +312,7 @@ known issue noted in its test.
     The line then claims "bound: cpu" with only 0.27 ms of GPU.
   - [x] **M2d** Add the CPU phase split (fixed, update, post_update, extract, prepare,
     record) to `RenderBenchmarkReport`.
-  - [ ] **M2e** `gpu_memory_bytes` reads 1 GiB on every run: it measures allocator
+  - [x] **M2e** `gpu_memory_bytes` reads 1 GiB on every run: it measures allocator
     blocks, not use. Report the bytes actually allocated.
   - [ ] **M2f** Print the slow-motion warning when the fixed tick hits the 8-step cap.
     It did not print at 100K.
@@ -341,6 +341,12 @@ known issue noted in its test.
   - [ ] **M2n** render_bench enables `ext_debug_utils` in release whenever the driver
     has it (`rendering/mod.rs:228-243`). Turn it on only with the
     `validation` feature, so the bench measures what games run.
+  - M2e Done: `render_bench eco` `gpu_memory_bytes` was 1073741824
+    (1 GiB of reserved blocks) every run. After: 103.5 MiB suballocated,
+    on Eco and High alike. Large images that get dedicated allocations are
+    still not counted (existing ponytail note). Test:
+    `frames_record_the_declared_passes_with_their_layouts` (gpu-tests,
+    in-use below reserved).
   - M2d Done: `render_bench eco` reports had no phase split. After,
     `cpu_phases_ms` (mean ms): fixed 0.179, update 0.022, post_update
     0.049, extract 0.099, prepare 0.092, record 0.200; fixed + extract +
@@ -1082,3 +1088,4 @@ Already fine, so do not redo these:
 - 2026-10-16 19:00 M2b done (per-tick CPU fixed and GPU Physics on the perf line), commit follows 416abaa; next M2c.
 - 2026-10-16 19:20 M2c done (bench CPU no longer counts extraction twice), commit follows 6d76b63; next M2d.
 - 2026-10-16 19:40 M2d done (cpu_phases_ms in RenderBenchmarkReport), commit follows bc5bcd5; next M2e.
+- 2026-10-16 20:00 M2e done (gpu_memory_bytes reports in-use bytes, 1 GiB to 103.5 MiB), commit follows 99c53cd; next M2f.
