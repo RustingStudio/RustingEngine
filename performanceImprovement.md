@@ -1083,6 +1083,47 @@ Already fine, so do not redo these:
 - navigation runs only on demand
 - memory: RSS is flat over 90 s runs at 10K and 100K bodies (no leak)
 
+## Found by the loop
+
+### Sweep 1 (2026-10-16, after M2a-M2f)
+
+Benchmarks in `target/perf-loop/sweep1/`, no other GPU job. Eco frame p95
+4.52 ms, CPU p95 0.55 ms, Physics pass 1.56 ms; High frame p95 6.11 ms; Eco
+50K bears frame mean 12.8 ms, CPU mean 3.6 ms; 100K falling 36.9 ms GPU
+Physics and 2.25 ms CPU fixed per tick; 10K falling 2.1-2.3 ms GPU Physics
+per tick. physics_suite matches the round 2 table.
+
+Nsight on Eco 50K bears with 50 updates (frame-pointer build, render
+thread, 5081 samples). The bears scene had no profile before. Every hot
+spot maps to an existing item, so these are evidence, not new items:
+
+| % | Function | Item |
+|---|---|---|
+| 26.5 | `extract_render_world` | R13 |
+| 19.8 | `propagate_transforms`, of which `update_moved` 16.0 (its SipHash `HashSet` is 9.4) | S4 |
+| 11.9 | `update_skins` (`morph_weights` and `IndexMap::get` per renderer; the bears have no skin) | N7 |
+| 8.5 | `prepare_render_instances` | T2 |
+| 8.2 | `shadow_runs`, of which `bounds_in_frustum` 6.6 | R2a/b, R15 |
+| 4.8 | vulkano `AutoCommandBufferBuilder::build` | N8 |
+
+The main thread spends its other samples in the NVIDIA driver's wait
+(`pthread_rwlock_trywrlock`), because this run is GPU-bound.
+
+- [ ] **P1 GPU-cull counters drop to 0 when a readback is still locked.**
+  - The problem: `collect_cull_readbacks` (`scene_renderer.rs:2607-2620`)
+    skips a draw-command buffer whose `read()` fails, then stores the sum
+    anyway. vulkano keeps the GPU write lock until the frame's future is
+    cleaned up, which can be after its fence signals, so `read()` returns
+    `AccessConflict` and the frame counts 0.
+  - Evidence: `physics_bench falling 10000` perf lines alternate between
+    `triangles 120012` and `triangles 0` with the same 10K cubes on screen
+    (`target/perf-loop/sweep1/phys10k.out`). `visible_instances` has the
+    same path.
+  - Fix: leave the entry pending (or keep the old numbers) when any read
+    fails; take only fully read frames.
+  - Gate: a unit or GPU test where a locked readback keeps the previous
+    count; the 10K perf line never shows `triangles 0`.
+
 ## Loop log
 
 - 2026-10-16 18:40 M2a done (baseline compare, JSON stdout, driver drift warnings); full check passed; next M2b.
@@ -1091,3 +1132,4 @@ Already fine, so do not redo these:
 - 2026-10-16 19:40 M2d done (cpu_phases_ms in RenderBenchmarkReport), commit follows bc5bcd5; next M2e.
 - 2026-10-16 20:00 M2e done (gpu_memory_bytes reports in-use bytes, 1 GiB to 103.5 MiB), commit follows 99c53cd; next M2f.
 - 2026-10-16 20:30 M2f done (slow-motion warning prints at 100K, where frames are GPU-bound), commit follows 19cf47c; discovery sweep next, then M2g.
+- 2026-10-16 21:00 Discovery sweep 1 (benchmarks plus Nsight on 50K bears): hot spots map to R13, S4, N7, T2, R2, N8; added P1 (cull counters read 0); next M2g.
