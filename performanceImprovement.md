@@ -345,7 +345,7 @@ known issue noted in its test.
     has it (`rendering/mod.rs:228-243`). Turn it on only with the
     `validation` feature, so the bench measures what games run.
   - M2j Done: render_bench `cpu_phases_ms` gains `wait` (submit plus fence wait) and `untimed` (frame time minus every phase and the wait), so the phases now add up to `frame_time`. The High-only passes (`SceneColor`, `Transparent`) already had pass timestamps, so no new GPU marks were needed. `render_bench high --no-bodies`, median of 3 (one run of each set doubled under another engine's GPU load and is excluded): before, frame 3.07 ms, CPU 0.40, GPU passes 1.94, so 0.73 ms was unaccounted (the 6 ms gap in T5 is gone since the M2c-M2e fixes). After, frame 3.11 ms: phases 0.41, `wait` 2.60, `untimed` 0.02. The gap sits in the wait: 0.66 ms of submit and GPU time outside the timed passes. Outputs `target/perf-loop/m2j-{before,after}-*.json`. Test: `benchmark_records_every_metric_along_the_camera_path` checks the new phase names, that each is above zero, and that the phases sum to the mean frame time within 0.01 ms. Full check passed (2681 tests).
-  - M2ib Done: `physics_contacts.comp` already counts grid overflow, oversized bodies, hash collisions and fallback tests into `event_header.contacts`, and `RenderCapacityDiagnostics` already reads them back (tested by the fallback gpu-test), so no shader change was needed. The `RUSTING_PERF` line now prints them after the per-tick physics times. physics_bench falling 100000 (`target/perf-loop/m2ib-100000.out`): `contacts grid overflow 0 oversized 32 hash collisions 88824640 fallback tests 6400032` per frame (8 ticks x 4 rounds), with `Physics 216.45 ... contacts 178.53 oversized 27.95`. That is about 28 hash-collision visits per body per round: the hash table is capped by `contact_hash_budget` (`instance_budget / 8`) below 2 cells per body, so neighbour cells share slots. At 10K: 993704 hash collisions, 80004 fallback tests. Candidate for sweep 2: a bigger contact hash table. No new test: the line only formats counters that a gpu-test already covers. Full check passed (2681 tests).
+  - M2ib Done: `physics_contacts.comp` already counts grid overflow, oversized bodies, hash collisions and fallback tests into `event_header.contacts`, and `RenderCapacityDiagnostics` already reads them back (tested by the fallback gpu-test), so no shader change was needed. The `RUSTING_PERF` line now prints them after the per-tick physics times. physics_bench falling 100000 (`target/perf-loop/m2ib-100000.out`): `contacts grid overflow 0 oversized 32 hash collisions 88824640 fallback tests 6400032` per frame (8 ticks x 4 rounds), with `Physics 216.45 ... contacts 178.53 oversized 27.95`. That is about 28 hash-collision visits per body per round. (Corrected in sweep 2: `contact_hash_budget` is about 512 MB here and does not cap the table; it has 2 cells per body. See P2.) At 10K: 993704 hash collisions, 80004 fallback tests. Candidate for sweep 2: a bigger contact hash table. No new test: the line only formats counters that a gpu-test already covers. Full check passed (2681 tests).
   - M2ia Done: `PART_MARKS` 64 to 256 (8 ticks of 4 rounds x 3 dispatches plus step, hash and readback fit), and the physics pass marks `grid` (grid clear and build), `contacts`, `oversized`, `step`, `custom`, `hash` and `readback`, summed over rounds and ticks. The `RUSTING_PERF` line prints them after `Physics`. physics_bench falling 100000 (`target/perf-loop/m2i-100000.out`): `Physics 445.40 grid 9.02 contacts 365.98 oversized 67.69 step 1.01 hash 1.70`, so the contact pass is 82% of physics and the solver step 0.2%. At 10K: `Physics 4.48 grid 0.09 contacts 3.98 oversized 0.38 step 0.02 hash 0.01`. The parts sum to the pass within 0.01 ms. Another engine (RustingStrata) held the GPU during the run, so treat these times as shares, not absolutes. Test: `physics_events_read_back_from_transient_arenas_every_tick` now asserts that each tick has the parts `grid, contacts, oversized, step, hash` and that they sum to at most the Physics pass (a forced wrong name made it fail). The contact counters are split off as M2ib. Full check passed (2681 tests).
   - M2h Done: physics_bench now loads the tracked source scene `testGame/scenes/main.rscene`, not the gitignored cooked `testGame/build/main.rscene.bin`. Before: without the cooked file the bench exits with `Error: Io(... NotFound ...)`, and a cooked file from another engine build warns every run. After: `physics_bench falling 10000` runs with the cooked file removed and prints no warning. First playable frame, median of 3: 461 ms before (cooked), 497 ms after (source parse, +36 ms). No test: the change is the scene path of one example. The other nine examples that load testGame still use the cooked file. Full check passed (2681 tests).
  - M2g Done: `benchmarks/README.md` now says the 24 point lights fit every budget (Eco 256), adds v2.5.7 rows from sweep 1 (Eco 4.5/0.55/3.8 ms, High 6.1/0.68/4.8 ms, 0 dropped lights; 13 and 23 draws), keeps the v1.4.0 rows labelled as such (Eco then took 16 lights), documents the `times not compared` and `warning:` output from M2a, and says the stored baseline predates the current engine (M1 re-records it). Docs only; no code changed since the full check of b664a6d, and no test reads the README.
@@ -1132,6 +1132,53 @@ The main thread spends its other samples in the NVIDIA driver's wait
   - Gate: a unit or GPU test where a locked readback keeps the previous
     count; the 10K perf line never shows `triangles 0`.
 
+### Sweep 2 (2026-10-16, after M2g-M2j)
+
+Benchmarks in `target/perf-loop/sweep2/`, with another engine's job
+(`strata`) on the GPU, so times are rough. Eco frame mean 3.89 ms, p95
+4.57 ms, `wait` 3.21 ms; High frame mean 5.52 ms, p95 7.01 ms; Eco 50K
+bears frame mean 12.94 ms, CPU mean 3.69 ms (`post_update` 1.11, `extract`
+1.41, `prepare` 1.10, all tracked as S4, R13, T2). 100K falling: Physics
+238.5 ms per frame, of which `contacts` 197.0, `oversized` 30.4, `grid`
+8.2, `step` 1.2, `hash` 1.7 (M2ia parts); 29.7 ms GPU Physics per tick.
+physics_suite matches sweep 1. No Nsight run: the worst case is GPU-bound
+and the M2ia parts already split it per dispatch. Counters are unchanged
+from sweep 1 (Eco 13 draws, 142,768 triangles; High 23 draws).
+
+- [ ] **P2 The GPU contact pass costs 6 ms per round at 100K bodies.**
+  - The problem: `physics_contacts.comp` (contact `main`) visits 27
+    neighbour hash slots per body, dedupes them through a `uint visited[27]`
+    array (up to 351 compares, likely in local memory), and the table has
+    only 2 cells per body (`PhysicsContactGrid::hash_cells`,
+    `scene_renderer.rs:1368`), so each body also visits bodies of other
+    cells that share a slot.
+  - Evidence: physics_bench falling 100000, `contacts` 197.0 of 238.5 ms
+    Physics per frame (32 rounds, so 6.2 ms per round), with 88,824,640
+    hash collisions per frame, 28 per body per round. A Python model of a
+    dense block (one body per cell) predicts 9.4 visits at 2 cells per body,
+    4.3 at 4, 2.1 at 8; a mixed hash does not beat the current one. Why the
+    bench sees 3 times the model is open.
+  - Fix: drop the `visited` dedupe (the contact sums are max, min and or,
+    so visiting a slot twice gives the same body result; only the
+    hash-collision counter changes), and raise the table to 8 cells per
+    body within `contact_hash_budget` (100K bodies: 1M cells, 68 MB).
+  - Gate: `contacts` at 100K falls at least 30% (M2ia part, median of 3);
+    the bit-identical physics guards pass unchanged.
+
+- [ ] **P3 One workgroup per oversized body serialises its tests.**
+  - The problem: `OVERSIZED_PASS` (`physics_contacts.comp`) gives each
+    oversized body one 256-thread workgroup, which tests every body in the
+    scene, every contact round.
+  - Evidence: physics_bench falling 100000, `oversized` 30.4 ms of 238.5 ms
+    Physics per frame (12.7%) for one oversized body (`oversized 32` over
+    32 rounds), about 0.95 ms per round for 100K tests.
+  - Fix: split each oversized body over several workgroups, each writing a
+    partial max/min/or result to its own slot, then reduce the slots in a
+    fixed order in a second dispatch (per-body slots, no order-dependent
+    atomics).
+  - Gate: `oversized` at 100K falls at least 50%; the bit-identical physics
+    guards pass unchanged.
+
 ## Loop log
 
 - 2026-10-16 18:40 M2a done (baseline compare, JSON stdout, driver drift warnings); full check passed; next M2b.
@@ -1146,3 +1193,4 @@ The main thread spends its other samples in the NVIDIA driver's wait
 - 2026-10-16 21:45 M2ia done (per-dispatch physics parts on the perf line; contacts are 82% of physics at 100K), commit follows 7be9522; M2ib split off; next M2j.
 - 2026-10-16 22:05 M2ib done (contact counters on the perf line; 88.8M hash collisions per frame at 100K), commit follows f0903e5; next M2j.
 - 2026-10-16 22:30 M2j done (render_bench `wait` and `untimed` phases; the frame gap is in the fence wait), commit follows 8e9c6a3; next M2k.
+- 2026-10-16 22:45 Discovery sweep 2: added P2 (contact pass per-round cost) and P3 (oversized pass serialised); corrected the M2ib cause; next M2k.
