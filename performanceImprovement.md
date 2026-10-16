@@ -321,11 +321,14 @@ known issue noted in its test.
   - [x] **M2h** Recook `testGame/build/main.rscene.bin`, or make physics_bench stop
     loading testGame. Every run warns that the cooked file came from another
     engine build.
-  - [ ] **M2i N10** Per-dispatch physics timestamps on the `RUSTING_PERF` line, plus
-    the contact counters. Raise `PART_MARKS` (`scene_renderer.rs:315`) from
+  - [x] **M2ia N10** Per-dispatch physics timestamps on the `RUSTING_PERF` line.
+    Raise `PART_MARKS` (`scene_renderer.rs:315`) from
     64 and mark each physics dispatch (`:4426-4571`). The round-2 patch is
     in the scratchpad `perf/nsys/src-patch`. Verify: a gpu-test that the
     parts sum to the Physics pass.
+  - [ ] **M2ib N10** The contact counters: pairs tested and contacts found per
+    tick, from a shader counter (an atomic counter is allowed; it does not
+    feed the simulation), on the `RUSTING_PERF` line.
   - [ ] **M2j T5** Add `untimed_ms` (frame minus measured phases) and timestamps
     around the fence wait and the High-only passes. High `--no-bodies` has
     about 6 ms per frame that no phase covers (`benchmark.rs:328-400`).
@@ -341,6 +344,7 @@ known issue noted in its test.
   - [ ] **M2n** render_bench enables `ext_debug_utils` in release whenever the driver
     has it (`rendering/mod.rs:228-243`). Turn it on only with the
     `validation` feature, so the bench measures what games run.
+  - M2ia Done: `PART_MARKS` 64 to 256 (8 ticks of 4 rounds x 3 dispatches plus step, hash and readback fit), and the physics pass marks `grid` (grid clear and build), `contacts`, `oversized`, `step`, `custom`, `hash` and `readback`, summed over rounds and ticks. The `RUSTING_PERF` line prints them after `Physics`. physics_bench falling 100000 (`target/perf-loop/m2i-100000.out`): `Physics 445.40 grid 9.02 contacts 365.98 oversized 67.69 step 1.01 hash 1.70`, so the contact pass is 82% of physics and the solver step 0.2%. At 10K: `Physics 4.48 grid 0.09 contacts 3.98 oversized 0.38 step 0.02 hash 0.01`. The parts sum to the pass within 0.01 ms. Another engine (RustingStrata) held the GPU during the run, so treat these times as shares, not absolutes. Test: `physics_events_read_back_from_transient_arenas_every_tick` now asserts that each tick has the parts `grid, contacts, oversized, step, hash` and that they sum to at most the Physics pass (a forced wrong name made it fail). The contact counters are split off as M2ib. Full check passed (2681 tests).
   - M2h Done: physics_bench now loads the tracked source scene `testGame/scenes/main.rscene`, not the gitignored cooked `testGame/build/main.rscene.bin`. Before: without the cooked file the bench exits with `Error: Io(... NotFound ...)`, and a cooked file from another engine build warns every run. After: `physics_bench falling 10000` runs with the cooked file removed and prints no warning. First playable frame, median of 3: 461 ms before (cooked), 497 ms after (source parse, +36 ms). No test: the change is the scene path of one example. The other nine examples that load testGame still use the cooked file. Full check passed (2681 tests).
  - M2g Done: `benchmarks/README.md` now says the 24 point lights fit every budget (Eco 256), adds v2.5.7 rows from sweep 1 (Eco 4.5/0.55/3.8 ms, High 6.1/0.68/4.8 ms, 0 dropped lights; 13 and 23 draws), keeps the v1.4.0 rows labelled as such (Eco then took 16 lights), documents the `times not compared` and `warning:` output from M2a, and says the stored baseline predates the current engine (M1 re-records it). Docs only; no code changed since the full check of b664a6d, and no test reads the README.
  - M2f Done: `physics_bench falling 100000`, release, 40 s, `RUSTING_PERF=1`: before, no warning (frames of 218 ms run the 8-step cap, but CPU fixed is 18-19 ms, under the 133 ms simulated, so `slow` never held). After: `warning: frames run 8 fixed steps (CPU 19ms) and still fall behind the 133ms they simulate; the game now runs in slow motion.` printed once. The warning now also fires after 4 frames in a row that hit the cap with a step still owed; stepping is unchanged (the slow-motion clamp still needs slow CPU steps). Test `capped_frames_that_fall_behind_warn_even_with_fast_steps`: one hitch does not warn, sustained capped frames do. Log: `target/perf-loop/m2f-after.log`.
@@ -1137,3 +1141,4 @@ The main thread spends its other samples in the NVIDIA driver's wait
 - 2026-10-16 21:00 Discovery sweep 1 (benchmarks plus Nsight on 50K bears): hot spots map to R13, S4, N7, T2, R2, N8; added P1 (cull counters read 0); next M2g.
 - 2026-10-16 21:15 M2g done (benchmarks/README.md current), commit follows a790e34; next M2h.
 - 2026-10-16 21:25 M2h done (physics_bench loads the source scene, no stale-cook warning or NotFound), commit follows 9a5e7d0; next M2i.
+- 2026-10-16 21:45 M2ia done (per-dispatch physics parts on the perf line; contacts are 82% of physics at 100K), commit follows 7be9522; M2ib split off; next M2j.

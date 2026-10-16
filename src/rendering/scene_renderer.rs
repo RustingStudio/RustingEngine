@@ -309,13 +309,15 @@ impl GpuPassTimes {
 /// as `(pass, part, time)`: each shadow view (`cascade0`..), and the
 /// scene pass's `opaque`, `terrain` (splat materials), `foliage` (materials
 /// of `rusting.foliage` copies) and `sky` (sky, sky fog and fog volumes)
-/// draws. Parts come from timestamps between draws, so they are
+/// draws, and the physics pass's dispatches summed over its ticks: `grid`,
+/// `contacts`, `oversized`, `step`, `custom` (condition shaders), `hash`
+/// and `readback`. Parts come from timestamps between draws, so they are
 /// approximate where draws overlap on the GPU. Empty without timestamps.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GpuPartTimes(pub Vec<(FramePass, &'static str, Duration)>);
 
 /// Timestamp queries after the pass pairs, for part boundaries.
-const PART_MARKS: u32 = 64;
+const PART_MARKS: u32 = 256;
 
 /// Names of shadow views as [`GpuPartTimes`] parts.
 const SHADOW_VIEW_PARTS: [&str; SHADOW_VIEWS] = [
@@ -4488,6 +4490,7 @@ impl SceneRenderer {
                 // the grid), the built-in step, then each custom condition
                 // shader.
                 for _ in 0..CONTACT_ROUNDS {
+                    passes.part(&mut commands, Some("grid"))?;
                     commands
                         .fill_buffer(grid.counts.clone(), 0)
                         .map_err(|error| SceneRenderError(error.to_string()))?
@@ -4500,6 +4503,10 @@ impl SceneRenderer {
                     for (index, (pipeline, set)) in
                         resources.5.iter().enumerate()
                     {
+                        passes.part(
+                            &mut commands,
+                            Some(["grid", "contacts", "oversized"][index]),
+                        )?;
                         commands
                             .bind_pipeline_compute(pipeline.clone())
                             .map_err(|error| {
@@ -4534,7 +4541,7 @@ impl SceneRenderer {
                         })?;
                     }
                 }
-                let passes =
+                let solvers =
                     std::iter::once((&self.physics_pipeline, &resources.0))
                         .chain(
                             resources
@@ -4542,7 +4549,11 @@ impl SceneRenderer {
                                 .iter()
                                 .map(|(pipeline, set)| (pipeline, set)),
                         );
-                for (pipeline, set) in passes {
+                for (index, (pipeline, set)) in solvers.enumerate() {
+                    passes.part(
+                        &mut commands,
+                        Some(if index == 0 { "step" } else { "custom" }),
+                    )?;
                     commands
                         .bind_pipeline_compute(pipeline.clone())
                         .map_err(|error| SceneRenderError(error.to_string()))?
@@ -4563,6 +4574,7 @@ impl SceneRenderer {
                         })?;
                     }
                 }
+                passes.part(&mut commands, Some("hash"))?;
                 let hash = &self.physics_hash_pipeline;
                 commands
                     .bind_pipeline_compute(hash.clone())
@@ -4586,6 +4598,7 @@ impl SceneRenderer {
             }
             self.last_physics_tick = last_tick;
             if let Some(target) = &resources.3 {
+                passes.part(&mut commands, Some("readback"))?;
                 commands
                     .copy_buffer(CopyBufferInfo {
                         regions: readback.to_vec().into(),
@@ -18219,6 +18232,31 @@ mod tests {
             assert_eq!(events.len(), 1, "tick {tick}: {events:?}");
             assert_eq!(events[0].event_id, 7);
             assert_eq!(events[0].tick_low, tick as u32);
+            // Each dispatch is timed as a part, and the parts fill the
+            // physics pass.
+            let pass = scene
+                .renderer
+                .gpu_pass_times()
+                .0
+                .into_iter()
+                .find(|(pass, _)| *pass == FramePass::Physics);
+            if let Some((_, pass)) = pass {
+                let parts: Vec<_> = scene
+                    .renderer
+                    .gpu_part_times()
+                    .0
+                    .into_iter()
+                    .filter(|(pass, ..)| *pass == FramePass::Physics)
+                    .collect();
+                let names: Vec<_> = parts.iter().map(|part| part.1).collect();
+                assert_eq!(
+                    names,
+                    ["grid", "contacts", "oversized", "step", "hash"],
+                    "tick {tick}"
+                );
+                let sum: Duration = parts.iter().map(|part| part.2).sum();
+                assert!(sum <= pass, "tick {tick}: {sum:?} > {pass:?}");
+            }
         }
         assert_eq!(
             scene.renderer.capacity_diagnostics().physics_events_dropped,
