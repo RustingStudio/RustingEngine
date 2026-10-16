@@ -88,9 +88,10 @@ pub struct RenderBenchmarkReport {
     /// Mean GPU time per pass, by pass label.
     pub gpu_passes_ms: Vec<(String, f64)>,
     /// Mean CPU time per frame phase: `fixed`, `update`, `post_update`,
-    /// `extract`, `prepare` and `record`, then `wait` (submit and fence
-    /// wait, which covers the GPU work) and `untimed` (the rest of the
-    /// frame time, such as camera screens).
+    /// `extract`, `prepare` and `record`, then `bears` (moving the extra
+    /// bears), `screens` (recording the camera-screen feeds), `wait`
+    /// (submit and fence wait, which covers the GPU work) and `untimed`
+    /// (the rest of the frame time).
     #[serde(default)]
     pub cpu_phases_ms: Vec<(String, f64)>,
     pub draws: u32,
@@ -125,6 +126,12 @@ pub struct RenderBenchmarkReport {
     pub screen_every: u32,
     #[serde(default)]
     pub without_bodies: bool,
+    /// Most draws and triangles of the camera-screen feeds in one frame;
+    /// `draws` and `triangles` leave them out.
+    #[serde(default)]
+    pub screen_draws: u32,
+    #[serde(default)]
+    pub screen_triangles: u64,
 }
 
 impl RenderBenchmarkReport {
@@ -278,18 +285,20 @@ impl RenderBenchmarkReport {
 }
 
 /// Names of [`RenderBenchmarkReport::cpu_phases_ms`], in frame order.
-const CPU_PHASES: [&str; 8] = [
+const CPU_PHASES: [&str; 10] = [
     "fixed",
     "update",
     "post_update",
     "extract",
     "prepare",
     "record",
+    "bears",
+    "screens",
     "wait",
     "untimed",
 ];
 
-/// `timings` in the order of [`CPU_PHASES`], without `wait` and `untimed`.
+/// `timings` in the order of [`CPU_PHASES`], up to `record`.
 fn cpu_phases(timings: &CpuFrameTimings) -> [Duration; 6] {
     [
         timings.physics,
@@ -394,10 +403,13 @@ pub fn run_render_benchmark_with(
         renderer.take_physics_events_lost();
         *app.world_mut().get_mut::<Transform>(camera).unwrap() =
             render_benchmark_camera(frame);
+        let bears_start = Instant::now();
         update_render_benchmark_bears(app.world_mut(), &bears, extras, frame);
+        let bears_time = bears_start.elapsed();
         app.update(RENDER_BENCHMARK_FRAME_TIME)
             .map_err(|error| format!("frame {frame} update: {error}"))?;
         let world = app.world();
+        let screens_start = Instant::now();
         let screens = renderer
             .render_screens(
                 vulkano::sync::now(device.clone()).boxed(),
@@ -406,6 +418,7 @@ pub fn run_render_benchmark_with(
                 extent,
             )
             .map_err(|error| format!("frame {frame} screens: {error}"))?;
+        let screens_time = screens_start.elapsed();
         let rendered = renderer
             .render(
                 screens,
@@ -435,9 +448,12 @@ pub fn run_render_benchmark_with(
         for (total, time) in phases.iter_mut().zip(timed) {
             *total += time;
         }
-        phases[6] += wait;
-        phases[7] +=
-            frame_time.saturating_sub(wait + timed.iter().sum::<Duration>());
+        let measured = [bears_time, screens_time, wait];
+        for (total, time) in phases[6..9].iter_mut().zip(measured) {
+            *total += time;
+        }
+        phases[9] += frame_time
+            .saturating_sub(timed.iter().chain(&measured).sum::<Duration>());
         // Pass times lag a frame or two; each completed frame counts once
         // it is read, so the samples cover all but the last frames.
         let gpu = renderer.gpu_pass_times();
@@ -456,6 +472,9 @@ pub fn run_render_benchmark_with(
                 }
             }
         }
+        let screen = renderer.screen_counters();
+        report.screen_draws = report.screen_draws.max(screen.draws);
+        report.screen_triangles = report.screen_triangles.max(screen.triangles);
         let counters = renderer.render_counters();
         report.draws = report.draws.max(counters.draws);
         report.dispatches = report.dispatches.max(counters.dispatches);
@@ -618,9 +637,10 @@ mod tests {
             .map(|(name, _)| name.as_str())
             .collect();
         assert_eq!(phases, CPU_PHASES);
-        // Every phase that runs work in this scene took time.
+        // Every phase that runs work in this scene took time; it has no
+        // extra bears or screens.
         for (name, ms) in &report.cpu_phases_ms {
-            if *name != "update" {
+            if !["update", "bears", "screens"].contains(&name.as_str()) {
                 assert!(*ms > 0.0, "{name}: {:?}", report.cpu_phases_ms);
             }
         }
@@ -631,5 +651,33 @@ mod tests {
             "{sum} vs {:?}",
             report.frame_time
         );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
+    )]
+    fn benchmark_counts_screen_feeds_and_bears_apart() {
+        let base = crate::rendering::test_support::headless_device();
+        let report = run_render_benchmark_with(
+            base.queue.clone(),
+            [320, 180],
+            QualityProfile::Eco,
+            4,
+            RenderBenchmarkExtras {
+                screens: 2,
+                screen_size: [64, 36],
+                bears: 8,
+                bear_updates: 8,
+                ..RenderBenchmarkExtras::default()
+            },
+        )
+        .unwrap();
+        assert!(report.screen_draws > 0 && report.screen_triangles > 0);
+        let phase = |name: &str| {
+            report.cpu_phases_ms.iter().find(|p| p.0 == name).unwrap().1
+        };
+        assert!(phase("bears") > 0.0 && phase("screens") > 0.0);
     }
 }
