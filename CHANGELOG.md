@@ -5,6 +5,7 @@
 ### Changed
 
 - The slow-motion warning also prints when frames keep hitting the fixed-step cap while the CPU steps are fast, as in a GPU-bound scene with 100K bodies.
+- Scenes with many point and spot lights render faster: the GPU skips lights that cannot reach a pixel (256 lights: scene pass about 29% faster).
 
 ## [2.5.7] - 2026-10-16
 

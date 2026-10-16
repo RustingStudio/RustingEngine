@@ -1235,7 +1235,7 @@ of `post_effects.rs` found only `Arc` clones.
     at least 25% (median of 3), feed upload bytes reported and falling;
     screen-feed tests and golden images unchanged.
 
-- [ ] **P5 The scene light loop shades lights that cannot reach the pixel.**
+- [x] **P5 The scene light loop shades lights that cannot reach the pixel.**
   - The problem: the cluster loop in `scene.frag` (`:655-742`) computes
     range and cone attenuation, then runs the cookie lookup, the shadow
     test and the whole Cook-Torrance term even when the attenuation is 0.
@@ -1251,6 +1251,7 @@ of `post_effects.rs` found only `Arc` clones.
     when building clusters.
   - Gate: the Scene pass at `--lights 256` falls at least 25% (median of
     3); golden images unchanged.
+  - P5 Done: the cluster loop in `scene.frag` now `continue`s when the range fade and cone leave the attenuation at 0, before the cookie, the shadow test and Cook-Torrance. The skipped term was finite times 0, so no pixel changes. `render_bench eco --lights 256 --repeat 3`, with another engine (`strata`) on the GPU (88-100% busy) in every set, so runs alternated before and after: before (`target/perf-loop/p5-before{,2,3}.*`) Scene 7.76, 4.99 and 5.17 ms, median 5.17; after (`p5-after{,2}.*`) Scene 3.68 and 3.67 ms: -29%, gate met. Frame median 8.03 to 7.46-7.85 ms within the contention noise. No new test: the change is a shader early-out whose output is unchanged, which the golden-image gpu-tests guard; timing needs real hardware. Spots tested by cone bounds when building clusters stay open as a later step. Full check passed (2686 tests, golden images unchanged).
 
 ## Loop log
 
@@ -1274,3 +1275,4 @@ of `post_effects.rs` found only `Arc` clones.
 - 2026-10-17 00:10 M2n committed (856e0e8). M1 marked blocked: it writes `benchmarks/` and needs an idle GPU, so the owner records it; next M3.
 - 2026-10-17 00:40 M3 split into M3a-M3h; M3a done (render_bench `--lights N`; 256 lights take Scene from 1.5 to 5.0 ms on Eco), commit follows 6cc0442; next discovery sweep 3.
 - 2026-10-17 00:55 M3a committed (53eae9b). Discovery sweep 3 (benchmarks, Nsight on 6 camera screens, audit of `post_effects.rs`): added P4 (screen feeds repack instances, shadows and clusters per feed) and P5 (light loop shades zero-attenuation lights); next P5.
+- 2026-10-17 01:20 P5 done (light loop skips zero-attenuation lights; Scene at 256 lights 5.17 to 3.67 ms), commit follows a233240; next P4.
