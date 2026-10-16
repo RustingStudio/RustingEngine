@@ -10,6 +10,8 @@
 //! material, `--bear-updates N` moves that many of them every frame, and
 //! `--screen-every N` draws each feed every N frames, `--no-bodies` drops
 //! the 1,000 GPU physics bodies, and `--extent WxH` changes the frame size.
+//! `--repeat N` runs N times, prints the minimum and median mean frame
+//! time, warns when they spread over 20%, and keeps the median run.
 //!
 //! Renders the benchmark scene along its camera path (600 frames at
 //! 1920x1080, offscreen) and prints the report as JSON. With a baseline path:
@@ -17,7 +19,8 @@
 //! any material regression is printed and exits with status 1.
 
 use rusting_engine::rendering::benchmark::{
-    run_render_benchmark_with, RenderBenchmarkReport,
+    gpu_busy_percent, repeat_spread, run_render_benchmark_with,
+    RenderBenchmarkReport,
 };
 use rusting_engine::rendering::init_vulkan_headless;
 use rusting_engine::runtime::{
@@ -30,6 +33,7 @@ fn main() {
         ..RenderBenchmarkExtras::default()
     };
     let mut extent = [1920, 1080];
+    let mut repeats = 1;
     let mut positional = Vec::new();
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
@@ -54,6 +58,7 @@ fn main() {
             }
             "--no-bodies" => extras.without_bodies = true,
             "--extent" => extent = size(value()),
+            "--repeat" => repeats = value().parse().expect("count"),
             _ => positional.push(argument),
         }
     }
@@ -70,14 +75,41 @@ fn main() {
     let baseline = arguments.next();
 
     let base = init_vulkan_headless();
-    let report = run_render_benchmark_with(
-        base.queue.clone(),
-        extent,
-        quality,
-        RENDER_BENCHMARK_FRAMES,
-        extras,
-    )
-    .unwrap_or_else(|error| panic!("benchmark failed: {error}"));
+    let mut runs: Vec<RenderBenchmarkReport> = (0..repeats.max(1))
+        .map(|_| {
+            let busy = gpu_busy_percent();
+            let mut report = run_render_benchmark_with(
+                base.queue.clone(),
+                extent,
+                quality,
+                RENDER_BENCHMARK_FRAMES,
+                extras,
+            )
+            .unwrap_or_else(|error| panic!("benchmark failed: {error}"));
+            report.gpu_busy_percent =
+                busy.zip(gpu_busy_percent()).map(Into::into);
+            if let Some(before) = busy.filter(|busy| *busy > 10) {
+                eprintln!("warning: the GPU was {before}% busy before the run");
+            }
+            report
+        })
+        .collect();
+    let means: Vec<f64> =
+        runs.iter().map(|run| run.frame_time.mean_ms).collect();
+    let (min, median, spread) = repeat_spread(&means);
+    let mut report = runs
+        .swap_remove(means.iter().position(|mean| *mean == median).unwrap());
+    if means.len() > 1 {
+        eprintln!(
+            "{} runs: mean frame min {min:.2} ms, median {median:.2} ms, spread {:.0}%",
+            means.len(),
+            spread * 100.0
+        );
+        if spread > 0.2 {
+            eprintln!("warning: the runs spread over 20%; the GPU or CPU was not steady");
+        }
+        report.repeat_frame_means_ms = means;
+    }
     let json = serde_json::to_string_pretty(&report).unwrap();
     println!("{json}");
 
