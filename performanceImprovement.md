@@ -307,7 +307,7 @@ known issue noted in its test.
     a warning.
   - [x] **M2a** `render_bench` prints "Selected headless Vulkan device: ..." to stdout
     before the JSON, so `> report.json` is invalid. Send that line to stderr.
-  - [ ] **M2c** The windowed bench line counts extraction twice: `record_bench_work`
+  - [x] **M2c** The windowed bench line counts extraction twice: `record_bench_work`
     adds the update wall time, which already includes `render_extract`.
     The line then claims "bound: cpu" with only 0.27 ms of GPU.
   - [ ] **M2d** Add the CPU phase split (fixed, update, post_update, extract, prepare,
@@ -341,6 +341,11 @@ known issue noted in its test.
   - [ ] **M2n** render_bench enables `ext_debug_utils` in release whenever the driver
     has it (`rendering/mod.rs:228-243`). Turn it on only with the
     `validation` feature, so the bench measures what games run.
+  - M2c Done: `RUSTING_BENCH_FRAMES=600 physics_bench falling 10000`,
+    medians of 3 (strata CUDA job on the GPU): `cpu_p50_ms` 1.15 before,
+    above the 0.83 ms frame p50, so impossible; 0.69 after, below the
+    0.88 ms frame p50. GPU p50 0.25 ms, so "bound: cpu" is now real. Test:
+    `bench_cpu_time_counts_extraction_once`.
   - M2b Done: `RUSTING_PERF=1 RUSTING_QUIT_AFTER_MS=10000 physics_bench
     falling 10000` before printed only per-frame times (GPU 0.25 ms a frame
     at 1130 fps, since 19 frames in 20 run no tick). After, every line adds
@@ -1070,3 +1075,4 @@ Already fine, so do not redo these:
 
 - 2026-10-16 18:40 M2a done (baseline compare, JSON stdout, driver drift warnings); full check passed; next M2b.
 - 2026-10-16 19:00 M2b done (per-tick CPU fixed and GPU Physics on the perf line), commit follows 416abaa; next M2c.
+- 2026-10-16 19:20 M2c done (bench CPU no longer counts extraction twice), commit follows 6d76b63; next M2d.

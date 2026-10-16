@@ -5166,6 +5166,16 @@ type BenchRun = (
 /// frame rate, frame-time percentiles and where the frame time goes.
 pub const PERF_ENV: &str = "RUSTING_PERF";
 
+/// A bench frame's CPU work: the wall time of `App::update` (fixed steps,
+/// update, post update and extraction) plus the renderer's preparation and
+/// recording.
+fn bench_cpu_time(
+    update: std::time::Duration,
+    cpu: &crate::runtime::CpuFrameTimings,
+) -> std::time::Duration {
+    update + cpu.preparation + cpu.recording
+}
+
 /// p50, p95, p99 and the largest of some frame lengths (nearest rank);
 /// zeros when there are none. Sorts `lengths`.
 fn frame_percentiles(lengths: &mut [f64]) -> [f64; 4] {
@@ -5269,9 +5279,9 @@ impl ProjectApplication {
             .retain_sounds(|id| audio.has_sound(id.0));
     }
 
-    /// Adds this frame's CPU work (`update` plus extraction, preparation and
-    /// recording, not waits on the GPU) and the newest GPU pass time to a
-    /// bench run past its warm-up.
+    /// Adds this frame's CPU work (`update`, which already includes
+    /// extraction, plus preparation and recording, not waits on the GPU) and
+    /// the newest GPU pass time to a bench run past its warm-up.
     fn record_bench_work(&mut self, update: std::time::Duration) {
         let Some((0, _, _, work, passes)) = &mut self.bench else {
             return;
@@ -5284,7 +5294,7 @@ impl ProjectApplication {
             .world()
             .resource::<crate::runtime::CpuFrameTimings>();
         renderer.write_cpu_timings(&mut cpu);
-        let cpu = update + cpu.extraction + cpu.preparation + cpu.recording;
+        let cpu = bench_cpu_time(update, &cpu);
         let gpu = renderer.gpu_pass_times().total();
         work.push([cpu, gpu].map(|time| time.as_secs_f64() * 1000.0));
         passes.push(renderer.gpu_pass_breakdown());
@@ -6598,6 +6608,19 @@ mod tests {
         queue.begin_frame();
         world.insert_resource(queue);
         assert_eq!(GameScene { world: &mut world }.clicked(), ["Resume"]);
+    }
+
+    #[test]
+    fn bench_cpu_time_counts_extraction_once() {
+        let ms = std::time::Duration::from_millis;
+        let cpu = crate::runtime::CpuFrameTimings {
+            extraction: ms(5),
+            preparation: ms(2),
+            recording: ms(3),
+            ..Default::default()
+        };
+        // `update` already holds the extraction.
+        assert_eq!(bench_cpu_time(ms(10), &cpu), ms(15));
     }
 
     #[test]
