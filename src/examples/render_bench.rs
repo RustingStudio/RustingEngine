@@ -86,6 +86,15 @@ fn main() {
         Ok(stored) => {
             let stored: RenderBenchmarkReport = serde_json::from_str(&stored)
                 .unwrap_or_else(|error| panic!("{path}: {error}"));
+            if !report.same_machine(&stored) {
+                eprintln!(
+                    "times not compared: {} {} against baseline {} {}",
+                    report.device, report.driver, stored.device, stored.driver
+                );
+                for drift in report.time_growth(&stored) {
+                    eprintln!("warning: {drift}");
+                }
+            }
             let regressions = report.regressions(&stored);
             if regressions.is_empty() {
                 eprintln!("no regressions against {path}");

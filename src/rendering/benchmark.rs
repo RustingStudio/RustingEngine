@@ -125,7 +125,13 @@ impl RenderBenchmarkReport {
     fn extras(&self) -> RenderBenchmarkExtras {
         RenderBenchmarkExtras {
             screens: self.screens,
-            screen_size: self.screen_size,
+            // The size means nothing without screens; older reports
+            // stored it as zero.
+            screen_size: if self.screens == 0 {
+                [0, 0]
+            } else {
+                self.screen_size
+            },
             bears: self.bears,
             bear_updates: self.bear_updates,
             screen_every: self.screen_every,
@@ -148,13 +154,15 @@ impl RenderBenchmarkReport {
             || self.extras() != baseline.extras()
         {
             found.push(format!(
-                "run {:?} {:?} {} frames does not match baseline {:?} {:?} {} frames",
+                "run {:?} {:?} {} frames {:?} does not match baseline {:?} {:?} {} frames {:?}",
                 self.extent,
                 self.quality,
                 self.frames,
+                self.extras(),
                 baseline.extent,
                 baseline.quality,
                 baseline.frames,
+                baseline.extras(),
             ));
             return found;
         }
@@ -225,20 +233,38 @@ impl RenderBenchmarkReport {
                 found.push(format!("{name} rose from {then} to {now}"));
             }
         }
-        if self.device == baseline.device && self.driver == baseline.driver {
-            for (name, now, then) in [
-                ("frame time p95", self.frame_time, baseline.frame_time),
-                ("CPU time p95", self.cpu_time, baseline.cpu_time),
-                ("GPU time p95", self.gpu_time, baseline.gpu_time),
-            ] {
-                let limit = (then.p95_ms * (1.0 + REGRESSION_TOLERANCE))
-                    .max(then.p95_ms + REGRESSION_NOISE_MS);
-                if now.p95_ms > limit {
-                    found.push(format!(
-                        "{name} rose from {:.2} ms to {:.2} ms",
-                        then.p95_ms, now.p95_ms
-                    ));
-                }
+        if self.same_machine(baseline) {
+            found.extend(self.time_growth(baseline));
+        }
+        found
+    }
+
+    /// Whether times of `self` and `baseline` compare: same device and
+    /// driver.
+    #[must_use]
+    pub fn same_machine(&self, baseline: &Self) -> bool {
+        self.device == baseline.device && self.driver == baseline.driver
+    }
+
+    /// Material growth of the p95 frame, CPU and GPU times against
+    /// `baseline`, one line each. [`Self::regressions`] counts these only
+    /// on the same machine; across a driver update they are drift to warn
+    /// about.
+    #[must_use]
+    pub fn time_growth(&self, baseline: &Self) -> Vec<String> {
+        let mut found = Vec::new();
+        for (name, now, then) in [
+            ("frame time p95", self.frame_time, baseline.frame_time),
+            ("CPU time p95", self.cpu_time, baseline.cpu_time),
+            ("GPU time p95", self.gpu_time, baseline.gpu_time),
+        ] {
+            let limit = (then.p95_ms * (1.0 + REGRESSION_TOLERANCE))
+                .max(then.p95_ms + REGRESSION_NOISE_MS);
+            if now.p95_ms > limit {
+                found.push(format!(
+                    "{name} rose from {:.2} ms to {:.2} ms",
+                    then.p95_ms, now.p95_ms
+                ));
             }
         }
         found
@@ -485,6 +511,13 @@ mod tests {
         // Another machine's times are not compared; its counters are.
         run.device = "other gpu".into();
         assert_eq!(run.regressions(&baseline).len(), 3);
+        assert!(!run.same_machine(&baseline));
+        assert_eq!(run.time_growth(&baseline).len(), 1);
+
+        // A screen size without screens is not part of the run.
+        let mut sized = report();
+        sized.screen_size = [320, 180];
+        assert!(sized.regressions(&baseline).is_empty());
 
         run.extent = [1280, 720];
         let found = run.regressions(&baseline);
