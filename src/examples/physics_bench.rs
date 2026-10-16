@@ -117,4 +117,6 @@ thread_local! {
     static FRAMES: std::cell::Cell<(u32, f32)> = const { std::cell::Cell::new((0, 0.0)) };
 }
 
-rusting_game!("testGame/build/main.rscene.bin", update);
+// The source scene is tracked in git and never cooked by another engine
+// build, so the bench runs in a fresh checkout without `rusting cook`.
+rusting_game!("testGame/scenes/main.rscene", update);
