@@ -5396,6 +5396,16 @@ impl ProjectApplication {
                 per(cpu_fixed, cpu_ticks),
                 per(gpu_physics, gpu_ticks),
             );
+            // Why the contact pass is slow: bodies that missed the grid
+            // test every fallback body.
+            let capacity = renderer.capacity_diagnostics();
+            line += &format!(
+                " | contacts grid overflow {} oversized {} hash collisions {} fallback tests {}",
+                capacity.physics_grid_overflow,
+                capacity.physics_oversized_bodies,
+                capacity.physics_grid_hash_collisions,
+                capacity.physics_fallback_tests,
+            );
         }
         line += &format!(
             " | draws {} dispatches {} triangles {}",
