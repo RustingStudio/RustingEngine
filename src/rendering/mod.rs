@@ -229,10 +229,8 @@ pub fn probe_vulkan() -> Result<String, String> {
 pub fn try_init_vulkan_headless() -> Result<HeadlessVulkanBase, String> {
     let library = VulkanLibrary::new()
         .map_err(|error| format!("no Vulkan driver found: {error}"))?;
-    // Debug labels are recorded whenever the driver offers them, so headless
-    // GPU tests also exercise the renderer's label scopes.
     let enabled_extensions = InstanceExtensions {
-        ext_debug_utils: library.supported_extensions().ext_debug_utils,
+        ext_debug_utils: headless_debug_labels(&library),
         ..InstanceExtensions::empty()
     };
     headless_with(
@@ -242,6 +240,15 @@ pub fn try_init_vulkan_headless() -> Result<HeadlessVulkanBase, String> {
             ..Default::default()
         },
     )
+}
+
+/// Whether a headless instance enables `ext_debug_utils` for debug labels:
+/// in debug builds (so GPU tests exercise the renderer's label scopes) and
+/// with the `validation` feature, as the windowed instance does. Release
+/// tools such as render_bench then record what games record.
+fn headless_debug_labels(library: &VulkanLibrary) -> bool {
+    (cfg!(debug_assertions) || cfg!(feature = "validation"))
+        && library.supported_extensions().ext_debug_utils
 }
 
 /// The headless device on an instance made from `info`.
