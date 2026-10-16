@@ -146,7 +146,8 @@ pub fn init_vulkan_headless() -> HeadlessVulkanBase {
     let base =
         try_init_vulkan_headless().unwrap_or_else(|error| panic!("{error}"));
     let properties = base.device.physical_device().properties();
-    println!(
+    // stderr, so a report printed to stdout stays valid JSON.
+    eprintln!(
         "Selected headless Vulkan device: {} (vendor 0x{:x}, driver {}, api {})",
         properties.device_name,
         properties.vendor_id,

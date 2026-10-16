@@ -293,53 +293,63 @@ known issue noted in its test.
   v1.4.0 row for history. Today the stored Eco baseline fails the compare.
   Record on an idle GPU: stop strata, llama-server and games first, and note
   the driver (B5). Mark the stored v1.4.0 row as not reproducible.
-- [ ] **M2 Fix the benchmark tooling.**
-  - `physics_bench` reports ms per frame at 600-900 fps, where 9 frames in
+- [ ] **M2 Fix the benchmark tooling.** Split into M2a-M2n below, one
+  commit each.
+  - [ ] **M2b** `physics_bench` reports ms per frame at 600-900 fps, where 9 frames in
     10 run no tick. Report ms per tick: GPU Physics pass time divided by the
     ticks run, plus CPU fixed time divided by the ticks run.
-  - The stored baseline can never be compared. The example always sets
+  - [x] **M2a** The stored baseline can never be compared. The example always sets
     `screen_size` to [320,180]. The old JSON has no such field and reads as
     [0,0]. `regressions()` compares that field even with 0 screens, so every
     compare fails with "does not match baseline".
-  - Times are compared only when the driver string matches exactly, so any
+  - [x] **M2a** Times are compared only when the driver string matches exactly, so any
     driver update hides timing drift. Keep the rule, but print the drift as
     a warning.
-  - `render_bench` prints "Selected headless Vulkan device: ..." to stdout
+  - [x] **M2a** `render_bench` prints "Selected headless Vulkan device: ..." to stdout
     before the JSON, so `> report.json` is invalid. Send that line to stderr.
-  - The windowed bench line counts extraction twice: `record_bench_work`
+  - [ ] **M2c** The windowed bench line counts extraction twice: `record_bench_work`
     adds the update wall time, which already includes `render_extract`.
     The line then claims "bound: cpu" with only 0.27 ms of GPU.
-  - Add the CPU phase split (fixed, update, post_update, extract, prepare,
+  - [ ] **M2d** Add the CPU phase split (fixed, update, post_update, extract, prepare,
     record) to `RenderBenchmarkReport`.
-  - `gpu_memory_bytes` reads 1 GiB on every run: it measures allocator
+  - [ ] **M2e** `gpu_memory_bytes` reads 1 GiB on every run: it measures allocator
     blocks, not use. Report the bytes actually allocated.
-  - Print the slow-motion warning when the fixed tick hits the 8-step cap.
+  - [ ] **M2f** Print the slow-motion warning when the fixed tick hits the 8-step cap.
     It did not print at 100K.
-  - Fix the stale `benchmarks/README.md`: it says 24 lights exceed Eco's
+  - [ ] **M2g** Fix the stale `benchmarks/README.md`: it says 24 lights exceed Eco's
     budget (the budget is now 256) and lists 21 draws (Eco now makes 13).
-  - Recook `testGame/build/main.rscene.bin`, or make physics_bench stop
+  - [ ] **M2h** Recook `testGame/build/main.rscene.bin`, or make physics_bench stop
     loading testGame. Every run warns that the cooked file came from another
     engine build.
-  - **N10** Per-dispatch physics timestamps on the `RUSTING_PERF` line, plus
+  - [ ] **M2i N10** Per-dispatch physics timestamps on the `RUSTING_PERF` line, plus
     the contact counters. Raise `PART_MARKS` (`scene_renderer.rs:315`) from
     64 and mark each physics dispatch (`:4426-4571`). The round-2 patch is
     in the scratchpad `perf/nsys/src-patch`. Verify: a gpu-test that the
     parts sum to the Physics pass.
-  - **T5** Add `untimed_ms` (frame minus measured phases) and timestamps
+  - [ ] **M2j T5** Add `untimed_ms` (frame minus measured phases) and timestamps
     around the fence wait and the High-only passes. High `--no-bodies` has
     about 6 ms per frame that no phase covers (`benchmark.rs:328-400`).
-  - **T6** `cpu_time` leaves out `render_screens` and the bear update, and
+  - [ ] **M2k T6** `cpu_time` leaves out `render_screens` and the bear update, and
     the counters leave out screen draws (`benchmark.rs:366-372`). Add
     `screens_cpu_ms`, `bear_update_ms`, and screen draws and triangles.
-  - **T11** Record GPU busy state before and after the run
+  - [ ] **M2l T11** Record GPU busy state before and after the run
     (`/sys/class/drm/*/device/gpu_busy_percent` or `nvidia-smi`). Report the
     minimum and median of N repeats, and warn when the spread is over 20%.
-  - **T1 (counters part)** Split `upload_bytes` by category: instances,
+  - [ ] **M2m T1 (counters part)** Split `upload_bytes` by category: instances,
     clusters, uniforms, other. A unit test checks that they sum to the
     total.
-  - render_bench enables `ext_debug_utils` in release whenever the driver
+  - [ ] **M2n** render_bench enables `ext_debug_utils` in release whenever the driver
     has it (`rendering/mod.rs:228-243`). Turn it on only with the
     `validation` feature, so the bench measures what games run.
+  - M2a Done: `render_bench eco benchmarks/rtx3060-linux-eco.json` before
+    printed only "run [1920, 1080] Eco 600 frames does not match baseline"
+    and stdout started with the device line. After: stdout parses as JSON,
+    the compare runs (dispatches 4 to 15, triangles, upload 0.74 to 43 MB:
+    the real regressions M1 re-records), and the driver change
+    615.71.09/615.78.08 prints the time drift as warnings (frame p95 3.04
+    to 5.15 ms, GPU 2.20 to 4.16 ms). Test:
+    `regressions_flag_material_growth_only` (screen size without screens,
+    `same_machine`, `time_growth`).
 - [ ] **M3 Add stress modes, then baseline them.** The current bench has
   2-3 meshes, 5 untextured materials, about 1K instances (almost all GPU
   bodies), 24 lights and one shadow. It cannot show per-draw cost, texture
@@ -1049,3 +1059,4 @@ Already fine, so do not redo these:
 
 ## Loop log
 
+- 2026-10-16 18:40 M2a done (baseline compare, JSON stdout, driver drift warnings); full check passed; next M2b.
