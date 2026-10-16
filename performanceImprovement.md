@@ -418,6 +418,17 @@ known issue noted in its test.
     (`CpuFrameTimings.editor`), and history bytes after 100 edits.
   - A load test: 50 textures and 200 instances of one prefab, timed with
     `FIRST_FRAME_MARKER`.
+  Split into M3a-M3h; each one adds a mode and its measured numbers. The
+  baselines in `benchmarks/` stay with the owner (see M1).
+  - [x] **M3a** Night street: render_bench `--lights N`.
+  - [ ] **M3b** City.
+  - [ ] **M3c** Effects (particles, transparent instances, skinned).
+  - [ ] **M3d** High with a `LightProbeGrid` (R1).
+  - [ ] **M3e** 50K particles plus a heightfield with blockers (S3).
+  - [ ] **M3f** `physics_suite` JSON baseline with the render_bench rules.
+  - [ ] **M3g** Editor timing test on a generated 10K-entity scene.
+  - [ ] **M3h** Load test: 50 textures, 200 prefab instances.
+  - M3a Done: `RenderBenchmarkExtras::lights` (render_bench `--lights N`, report field `lights`) adds N lights on a grid 3 m up over the 72 m floor, alternating point lights and spots facing down; the first 8 points and 4 spots ask for shadows (the frame still shadows one light, and the sun wins). The `--bears 50000` mode already existed. `render_bench eco --lights N --repeat 3`, a game on the GPU (36-95% busy) in every set, medians, spread 1-2%: N=0 (`target/perf-loop/m3a-lights0.*`) frame 5.13 ms, GPU 3.49, Scene 1.51, prepare 0.10, cluster upload 67 KB a frame, 0 dropped lights. N=256: frame 9.37 ms, GPU 7.10, Scene 5.01 (3.3x), prepare 0.27 (2.6x), cluster upload 375 KB a frame (5.6x), 25 lights dropped over the Eco budget of 256. N=500: frame 9.28 ms, Scene 4.86, 269 dropped, so the budget caps the cost. The Scene pass grows about 14 us per clustered light. Test: `extra_lights_alternate_points_and_spots_with_few_shadows` (151 points, 150 spots, 8 and 4 shadowed for N=301). Candidate for sweep 3: Scene light loop cost and the per-frame cluster upload of an unchanged light set. Full check passed (2686 tests).
 - [x] **M4 Bisect the GPU physics floor.** Done in round 2 (bisect of 8
   history points plus 3 experiments, render_bench Eco, medians of 5).
   - `5d9f7b4` (v1.4.0) made `sim_recip`, `sim_rsqrt` and `sim_sqrt`
@@ -1208,3 +1219,4 @@ from sweep 1 (Eco 13 draws, 142,768 triangles; High 23 draws).
 - 2026-10-16 23:40 M2m done (upload bytes split into six parts; light clusters are 94% of eco's uploads), commit follows ba04ec7; next M2n.
 - 2026-10-16 23:55 M2n done (release headless instances skip `ext_debug_utils`; record -5%), commit follows 2c46613; M2 done; next M1.
 - 2026-10-17 00:10 M2n committed (856e0e8). M1 marked blocked: it writes `benchmarks/` and needs an idle GPU, so the owner records it; next M3.
+- 2026-10-17 00:40 M3 split into M3a-M3h; M3a done (render_bench `--lights N`; 256 lights take Scene from 1.5 to 5.0 ms on Eco), commit follows 6cc0442; next discovery sweep 3.
