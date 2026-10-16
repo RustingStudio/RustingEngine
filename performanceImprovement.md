@@ -1199,6 +1199,59 @@ from sweep 1 (Eco 13 draws, 142,768 triangles; High 23 draws).
   - Gate: `oversized` at 100K falls at least 50%; the bit-identical physics
     guards pass unchanged.
 
+### Sweep 3 (2026-10-17, after M2k-M2n and M3a)
+
+Benchmarks in `target/perf-loop/sweep3/`, with another engine's job
+(`strata`) holding the GPU 98-99% busy, so times are rough. Eco frame mean
+7.03 ms, CPU 0.52 ms, upload 72 KB a frame; High frame mean 9.79 ms, CPU
+0.67 ms; Eco 50K bears frame mean 17.8 ms, CPU 3.61 ms, instance upload
+12.3 MB a frame (R3); Eco `--screens 6 --bears 5000 --bear-updates 500`
+frame mean 18.8 ms, `screens` 3.39 ms of CPU, 399 screen draws. Counters
+match sweep 2 (Eco 13 draws, High 23). M3a's `--lights 256` run is the
+light-scaling evidence. Nsight on the screens run (frame-pointer build,
+5024 samples): `render_screens` holds 53% of all samples. The grep audit
+of `post_effects.rs` found only `Arc` clones.
+
+- [ ] **P4 Camera-screen feeds redo the main view's camera-free work.**
+  - The problem: `render_screens` (`scene_renderer.rs:2808`) gives each
+    feed its own `SceneRenderer`, and each feed's `render_frame` packs and
+    uploads every instance again (`prepare_render_instances`, `:7619`),
+    builds its own light clusters (`build_light_clusters`, `:1558`) and
+    shadow runs (`shadow_runs`, `:9112`), and builds a full command buffer.
+    The instance data does not depend on the camera. Feed uploads are not
+    counted: `screen_counters` sums only draws and triangles.
+  - Evidence: within `render_screens` (2660 samples): vulkano command
+    building 20.8%, `shadow_runs` 12.4% (`bounds_in_frustum` 9.8% self),
+    `prepare_render_instances` 10.5%, `build_light_clusters` 7.4%,
+    `collect_cull_readbacks` 3.9%, `PreparedGpuPhysics::clone` 2% of all
+    samples (R12). The `screens` phase is 3.39 ms (sweep 3) to 5.20 ms
+    (M2k) for 6 feeds, against 0.35 ms `record` for the main view.
+  - Fix: count feed uploads in `screen_counters` first, then let feeds
+    reuse the main renderer's packed instance buffer for the frame
+    (camera-free, written once) instead of packing and uploading their own.
+    Sharing shadows or lowering feed quality is a visible change, so it is
+    an owner decision.
+  - Gate: `screens` at `--screens 6 --bears 5000 --bear-updates 500` falls
+    at least 25% (median of 3), feed upload bytes reported and falling;
+    screen-feed tests and golden images unchanged.
+
+- [ ] **P5 The scene light loop shades lights that cannot reach the pixel.**
+  - The problem: the cluster loop in `scene.frag` (`:655-742`) computes
+    range and cone attenuation, then runs the cookie lookup, the shadow
+    test and the whole Cook-Torrance term even when the attenuation is 0.
+    It skips only `n_dot_l <= 0`. Clusters hold each spot as its full
+    range sphere (`build_light_clusters`), so most pixels in a spot's
+    clusters are outside its cone.
+  - Evidence: M3a, `render_bench eco --lights 256 --repeat 3`: the Scene
+    pass grows from 1.51 to 5.01 ms (3.3x, about 14 us per clustered
+    light), more than a third of the frame.
+  - Fix: `continue` when the attenuation is 0 after the range fade and the
+    cone (before the cookie and the shadow test). Adding exact 0 changes no
+    pixel, so golden images stay. Later, test spots by their cone bounds
+    when building clusters.
+  - Gate: the Scene pass at `--lights 256` falls at least 25% (median of
+    3); golden images unchanged.
+
 ## Loop log
 
 - 2026-10-16 18:40 M2a done (baseline compare, JSON stdout, driver drift warnings); full check passed; next M2b.
@@ -1220,3 +1273,4 @@ from sweep 1 (Eco 13 draws, 142,768 triangles; High 23 draws).
 - 2026-10-16 23:55 M2n done (release headless instances skip `ext_debug_utils`; record -5%), commit follows 2c46613; M2 done; next M1.
 - 2026-10-17 00:10 M2n committed (856e0e8). M1 marked blocked: it writes `benchmarks/` and needs an idle GPU, so the owner records it; next M3.
 - 2026-10-17 00:40 M3 split into M3a-M3h; M3a done (render_bench `--lights N`; 256 lights take Scene from 1.5 to 5.0 ms on Eco), commit follows 6cc0442; next discovery sweep 3.
+- 2026-10-17 00:55 M3a committed (53eae9b). Discovery sweep 3 (benchmarks, Nsight on 6 camera screens, audit of `post_effects.rs`): added P4 (screen feeds repack instances, shadows and clusters per feed) and P5 (light loop shades zero-attenuation lights); next P5.
