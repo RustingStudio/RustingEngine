@@ -287,12 +287,17 @@ known issue noted in its test.
 
 ## Phase 0: measure first (lane: tools, M4 in physics)
 
-- [ ] **M1 Refresh the baselines.** Store
+- [-] **M1 Refresh the baselines.** Store
   `benchmarks/rtx3060-linux-{eco,balanced,high}.json` from a fresh run on
   615.78.08. Add the table above to `benchmarks/README.md` and keep the
   v1.4.0 row for history. Today the stored Eco baseline fails the compare.
   Record on an idle GPU: stop strata, llama-server and games first, and note
   the driver (B5). Mark the stored v1.4.0 row as not reproducible.
+  - Blocked (loop, 2026-10-17): the loop writes only to `target/perf-loop/`,
+    never `benchmarks/`, and needs an idle GPU; a game held it (39-98% busy)
+    all evening. The owner records these: `render_bench <quality> --repeat 3
+    benchmarks/rtx3060-linux-<quality>.json` with the old file moved away,
+    and checks that M2l prints no busy or spread warning.
 - [x] **M2 Fix the benchmark tooling.** Split into M2a-M2n below, one
   commit each.
   - [x] **M2b** `physics_bench` reports ms per frame at 600-900 fps, where 9 frames in
@@ -1202,3 +1207,4 @@ from sweep 1 (Eco 13 draws, 142,768 triangles; High 23 draws).
 - 2026-10-16 23:20 M2l done (render_bench GPU busy state and `--repeat N` minimum, median and spread warning), commit follows 6bf2693; next M2m.
 - 2026-10-16 23:40 M2m done (upload bytes split into six parts; light clusters are 94% of eco's uploads), commit follows ba04ec7; next M2n.
 - 2026-10-16 23:55 M2n done (release headless instances skip `ext_debug_utils`; record -5%), commit follows 2c46613; M2 done; next M1.
+- 2026-10-17 00:10 M2n committed (856e0e8). M1 marked blocked: it writes `benchmarks/` and needs an idle GPU, so the owner records it; next M3.
