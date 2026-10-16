@@ -314,7 +314,7 @@ known issue noted in its test.
     record) to `RenderBenchmarkReport`.
   - [x] **M2e** `gpu_memory_bytes` reads 1 GiB on every run: it measures allocator
     blocks, not use. Report the bytes actually allocated.
-  - [ ] **M2f** Print the slow-motion warning when the fixed tick hits the 8-step cap.
+  - [x] **M2f** Print the slow-motion warning when the fixed tick hits the 8-step cap.
     It did not print at 100K.
   - [ ] **M2g** Fix the stale `benchmarks/README.md`: it says 24 lights exceed Eco's
     budget (the budget is now 256) and lists 21 draws (Eco now makes 13).
@@ -341,7 +341,8 @@ known issue noted in its test.
   - [ ] **M2n** render_bench enables `ext_debug_utils` in release whenever the driver
     has it (`rendering/mod.rs:228-243`). Turn it on only with the
     `validation` feature, so the bench measures what games run.
-  - M2e Done: `render_bench eco` `gpu_memory_bytes` was 1073741824
+  - M2f Done: `physics_bench falling 100000`, release, 40 s, `RUSTING_PERF=1`: before, no warning (frames of 218 ms run the 8-step cap, but CPU fixed is 18-19 ms, under the 133 ms simulated, so `slow` never held). After: `warning: frames run 8 fixed steps (CPU 19ms) and still fall behind the 133ms they simulate; the game now runs in slow motion.` printed once. The warning now also fires after 4 frames in a row that hit the cap with a step still owed; stepping is unchanged (the slow-motion clamp still needs slow CPU steps). Test `capped_frames_that_fall_behind_warn_even_with_fast_steps`: one hitch does not warn, sustained capped frames do. Log: `target/perf-loop/m2f-after.log`.
+ - M2e Done: `render_bench eco` `gpu_memory_bytes` was 1073741824
     (1 GiB of reserved blocks) every run. After: 103.5 MiB suballocated,
     on Eco and High alike. Large images that get dedicated allocations are
     still not counted (existing ponytail note). Test:
@@ -1089,3 +1090,4 @@ Already fine, so do not redo these:
 - 2026-10-16 19:20 M2c done (bench CPU no longer counts extraction twice), commit follows 6d76b63; next M2d.
 - 2026-10-16 19:40 M2d done (cpu_phases_ms in RenderBenchmarkReport), commit follows bc5bcd5; next M2e.
 - 2026-10-16 20:00 M2e done (gpu_memory_bytes reports in-use bytes, 1 GiB to 103.5 MiB), commit follows 99c53cd; next M2f.
+- 2026-10-16 20:30 M2f done (slow-motion warning prints at 100K, where frames are GPU-bound), commit follows 19cf47c; discovery sweep next, then M2g.
