@@ -132,6 +132,15 @@ pub struct RenderBenchmarkReport {
     pub screen_draws: u32,
     #[serde(default)]
     pub screen_triangles: u64,
+    /// Busiest GPU's load in percent before and after the run, when the
+    /// driver reports it; another process's load skews the times. The
+    /// value after covers the last second of this run too.
+    #[serde(default)]
+    pub gpu_busy_percent: Option<[u32; 2]>,
+    /// Mean frame time of each repeat when the run was repeated; this
+    /// report is the median one.
+    #[serde(default)]
+    pub repeat_frame_means_ms: Vec<f64>,
 }
 
 impl RenderBenchmarkReport {
@@ -282,6 +291,47 @@ impl RenderBenchmarkReport {
         }
         found
     }
+}
+
+/// Load of the busiest GPU in percent, from `nvidia-smi` or the DRM
+/// drivers' `gpu_busy_percent`; `None` when neither answers.
+pub fn gpu_busy_percent() -> Option<u32> {
+    let mut busy: Vec<u32> = std::fs::read_dir("/sys/class/drm")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|card| {
+            std::fs::read_to_string(card.path().join("device/gpu_busy_percent"))
+                .ok()
+        })
+        .filter_map(|text| text.trim().parse().ok())
+        .collect();
+    if let Ok(output) = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        busy.extend(
+            text.lines()
+                .filter_map(|line| line.trim().parse::<u32>().ok()),
+        );
+    }
+    busy.into_iter().max()
+}
+
+/// Minimum, median and spread (max over min, minus one) of the repeats'
+/// mean frame times. The median of an even count is the lower middle, so
+/// it is always one of the runs.
+#[must_use]
+pub fn repeat_spread(means: &[f64]) -> (f64, f64, f64) {
+    let mut sorted = means.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let min = sorted[0];
+    let median = sorted[(sorted.len() - 1) / 2];
+    (min, median, sorted[sorted.len() - 1] / min - 1.0)
 }
 
 /// Names of [`RenderBenchmarkReport::cpu_phases_ms`], in frame order.
@@ -592,6 +642,17 @@ mod tests {
         let found = run.regressions(&baseline);
         assert_eq!(found.len(), 1);
         assert!(found[0].contains("does not match baseline"), "{found:?}");
+    }
+
+    #[test]
+    fn repeats_report_minimum_median_and_spread() {
+        let (min, median, spread) = repeat_spread(&[12.0, 10.0, 11.0]);
+        assert_eq!((min, median), (10.0, 11.0));
+        assert!((spread - 0.2).abs() < 1e-12);
+        let (min, median, spread) = repeat_spread(&[13.0, 10.0, 10.5, 30.0]);
+        assert_eq!((min, median), (10.0, 10.5));
+        assert!((spread - 2.0).abs() < 1e-12);
+        assert_eq!(repeat_spread(&[4.0]), (4.0, 4.0, 0.0));
     }
 
     #[test]
