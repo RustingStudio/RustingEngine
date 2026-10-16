@@ -295,7 +295,7 @@ known issue noted in its test.
   the driver (B5). Mark the stored v1.4.0 row as not reproducible.
 - [ ] **M2 Fix the benchmark tooling.** Split into M2a-M2n below, one
   commit each.
-  - [ ] **M2b** `physics_bench` reports ms per frame at 600-900 fps, where 9 frames in
+  - [x] **M2b** `physics_bench` reports ms per frame at 600-900 fps, where 9 frames in
     10 run no tick. Report ms per tick: GPU Physics pass time divided by the
     ticks run, plus CPU fixed time divided by the ticks run.
   - [x] **M2a** The stored baseline can never be compared. The example always sets
@@ -341,6 +341,15 @@ known issue noted in its test.
   - [ ] **M2n** render_bench enables `ext_debug_utils` in release whenever the driver
     has it (`rendering/mod.rs:228-243`). Turn it on only with the
     `validation` feature, so the bench measures what games run.
+  - M2b Done: `RUSTING_PERF=1 RUSTING_QUIT_AFTER_MS=10000 physics_bench
+    falling 10000` before printed only per-frame times (GPU 0.25 ms a frame
+    at 1130 fps, since 19 frames in 20 run no tick). After, every line adds
+    `per tick: CPU fixed 0.26 GPU Physics 1.92 ms (60 ticks, 60 timed)`.
+    `SceneRenderer::take_physics_tick_totals` sums the Physics pass over
+    every completed frame. Test:
+    `physics_events_read_back_from_transient_arenas_every_tick` (gpu-tests).
+    The lane had no `testGame/build/main.rscene.bin`; `rusting cook
+    testGame` made it (gitignored).
   - M2a Done: `render_bench eco benchmarks/rtx3060-linux-eco.json` before
     printed only "run [1920, 1080] Eco 600 frames does not match baseline"
     and stdout started with the device line. After: stdout parses as JSON,
@@ -1060,3 +1069,4 @@ Already fine, so do not redo these:
 ## Loop log
 
 - 2026-10-16 18:40 M2a done (baseline compare, JSON stdout, driver drift warnings); full check passed; next M2b.
+- 2026-10-16 19:00 M2b done (per-tick CPU fixed and GPU Physics on the perf line), commit follows 416abaa; next M2c.
