@@ -216,7 +216,14 @@ pub struct RenderBenchmarkExtras {
     pub bear_updates: usize,
     /// Removes the GPU physics bodies, leaving a scene that only renders.
     pub without_bodies: bool,
+    /// Night-street lights on a grid 3 m up: alternating point lights and
+    /// spot lights facing down. The first 8 point lights and 4 spots ask
+    /// for shadows; the frame shadows one light at most.
+    pub lights: usize,
 }
+
+/// Point lights, then spots, that ask for shadows in the extra lights.
+pub const RENDER_BENCHMARK_SHADOWED_LIGHTS: [usize; 2] = [8, 4];
 
 /// Name of bear `index` in [`spawn_render_benchmark_extras`].
 #[must_use]
@@ -297,6 +304,45 @@ pub fn spawn_render_benchmark_extras(
             .collect();
         for body in bodies {
             world.despawn(body);
+        }
+    }
+    let side = (extras.lights as f32).sqrt().ceil() as usize;
+    let spacing = 72.0 / side.max(1) as f32;
+    for index in 0..extras.lights {
+        let [x, z] = grid(index, side, spacing);
+        let transform = Transform {
+            position: [x, 3.0, z],
+            rotation: crate::engine::rotation_facing([0.0, -1.0, 0.0]),
+            ..Transform::default()
+        };
+        let mut color = [0.4; 3];
+        color[index % 3] = 1.0;
+        let name = Name(format!("Benchmark Street Light {index}"));
+        let [points, spots] = RENDER_BENCHMARK_SHADOWED_LIGHTS;
+        if index % 2 == 0 {
+            world.spawn((
+                name,
+                transform,
+                PointLight {
+                    color,
+                    intensity: 300.0,
+                    range: 8.0,
+                    shadows: index / 2 < points,
+                    radius: 0.0,
+                },
+            ));
+        } else {
+            world.spawn((
+                name,
+                transform,
+                super::SpotLight {
+                    color,
+                    intensity: 600.0,
+                    range: 8.0,
+                    shadows: index / 2 < spots,
+                    ..super::SpotLight::default()
+                },
+            ));
         }
     }
     let side = (extras.bears as f32).sqrt().ceil() as usize;
@@ -415,5 +461,32 @@ mod tests {
         assert_eq!(bodies, 1 + RENDER_BENCHMARK_BODIES);
         assert_eq!((points, suns), (RENDER_BENCHMARK_POINT_LIGHTS, 1));
         assert_eq!(counts().0, layout);
+    }
+
+    #[test]
+    fn extra_lights_alternate_points_and_spots_with_few_shadows() {
+        let mut world = World::new();
+        spawn_render_benchmark(&mut world);
+        spawn_render_benchmark_extras(
+            &mut world,
+            RenderBenchmarkExtras {
+                lights: 301,
+                ..RenderBenchmarkExtras::default()
+            },
+        );
+        let points: Vec<_> =
+            world.query::<&PointLight>().iter(&world).copied().collect();
+        let spots: Vec<_> = world
+            .query::<&super::super::SpotLight>()
+            .iter(&world)
+            .copied()
+            .collect();
+        assert_eq!(points.len(), RENDER_BENCHMARK_POINT_LIGHTS + 151);
+        assert_eq!(spots.len(), 150);
+        let shadowed = [
+            points.iter().filter(|light| light.shadows).count(),
+            spots.iter().filter(|light| light.shadows).count(),
+        ];
+        assert_eq!(shadowed, RENDER_BENCHMARK_SHADOWED_LIGHTS);
     }
 }
