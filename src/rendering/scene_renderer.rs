@@ -1963,6 +1963,8 @@ pub struct SceneRenderer {
     prepared_materials: HashMap<u64, PreparedMaterial>,
     /// Camera images by the key of the material they replace maps of.
     screen_feeds: HashMap<u64, ScreenFeed>,
+    /// Draws and triangles of the feeds the last `render_screens` drew.
+    screen_counters: RenderCounters,
     /// Calls of [`Self::render_screens`], for `update_every`.
     screen_frame: u64,
     /// Feeds the last [`Self::render_screens`] drew: camera and feed key.
@@ -2347,6 +2349,7 @@ impl SceneRenderer {
             prepared_textures: HashMap::new(),
             prepared_materials: HashMap::new(),
             screen_feeds: HashMap::new(),
+            screen_counters: RenderCounters::default(),
             screen_frame: 0,
             screens_drawn: Vec::new(),
             white_texture,
@@ -2756,6 +2759,7 @@ impl SceneRenderer {
             })
         });
         let mut future = before;
+        self.screen_counters = RenderCounters::default();
         // Feeds draw GPU bodies from this renderer's states, one frame
         // behind, instead of simulating every body again per screen.
         let shared_physics = self
@@ -2861,8 +2865,17 @@ impl SceneRenderer {
                 render_world,
                 assets,
             )?;
+            let counters = feed.renderer.render_counters();
+            self.screen_counters.draws += counters.draws;
+            self.screen_counters.triangles += counters.triangles;
         }
         Ok(future)
+    }
+
+    /// Draws and triangles of the camera-screen feeds drawn by the last
+    /// [`Self::render_screens`]; [`Self::render_counters`] leaves them out.
+    pub fn screen_counters(&self) -> RenderCounters {
+        self.screen_counters
     }
 
     pub fn render(
