@@ -101,6 +101,9 @@ pub struct RenderBenchmarkReport {
     pub gpu_memory_bytes: u64,
     /// Total bytes written to GPU buffers over the run.
     pub upload_bytes: u64,
+    /// `upload_bytes` by part (see `UploadSplit`), totals over the run.
+    #[serde(default)]
+    pub upload_split_bytes: Vec<(String, u64)>,
     pub physics_bodies: usize,
     /// Totals over the run.
     pub physics_command_bytes: u64,
@@ -534,6 +537,16 @@ pub fn run_render_benchmark_with(
         report.gpu_memory_bytes =
             report.gpu_memory_bytes.max(counters.gpu_memory_bytes);
         report.upload_bytes += counters.upload_bytes;
+        let parts = counters.upload_split.parts();
+        if report.upload_split_bytes.is_empty() {
+            report.upload_split_bytes =
+                parts.iter().map(|(name, _)| ((*name).into(), 0)).collect();
+        }
+        for ((_, total), (_, bytes)) in
+            report.upload_split_bytes.iter_mut().zip(parts)
+        {
+            *total += bytes;
+        }
         report.physics_command_bytes += counters.physics_command_bytes;
         report.physics_event_bytes += counters.physics_event_bytes;
         report.physics_state_bytes += counters.physics_state_bytes;
@@ -685,6 +698,12 @@ mod tests {
         assert!(report.draws > 0 && report.dispatches > 0);
         assert!(report.triangles > 0 && report.visible_instances > 0);
         assert!(report.gpu_memory_bytes > 0 && report.upload_bytes > 0);
+        let split = &report.upload_split_bytes;
+        assert_eq!(
+            split.iter().map(|(_, bytes)| bytes).sum::<u64>(),
+            report.upload_bytes,
+            "{split:?}"
+        );
         assert_eq!(
             report.physics_bodies,
             1 + crate::runtime::RENDER_BENCHMARK_BODIES

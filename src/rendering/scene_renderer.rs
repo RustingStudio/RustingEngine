@@ -270,6 +270,8 @@ pub struct RenderCounters {
     /// Bytes the CPU wrote into GPU buffers for the frame, including new
     /// meshes, textures, and instance lists.
     pub upload_bytes: u64,
+    /// `upload_bytes` by what the bytes are for.
+    pub upload_split: UploadSplit,
     /// GPU physics commands uploaded for the frame, and their bytes.
     pub physics_commands: u32,
     pub physics_command_bytes: u64,
@@ -290,6 +292,66 @@ pub struct RenderCounters {
     // ponytail: vulkano does not track dedicated allocations (large
     // images) in its pools; count them at creation if they matter.
     pub gpu_memory_bytes: u64,
+}
+
+/// [`RenderCounters::upload_bytes`] by what the bytes are for; the parts
+/// sum to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadSplit {
+    /// Instance, cull, visibility and draw-command lists.
+    pub instances: u64,
+    /// Light cluster lists.
+    pub clusters: u64,
+    /// Lights and small per-pass parameter blocks.
+    pub uniforms: u64,
+    /// GPU physics commands, colliders, event headers and state.
+    pub physics: u64,
+    /// New meshes, textures and skinning inputs.
+    pub assets: u64,
+    /// Particles, debug lines, 2D lights, water and foliage fields.
+    pub other: u64,
+}
+
+impl UploadSplit {
+    /// Each part with its name, for reports.
+    #[must_use]
+    pub fn parts(&self) -> [(&'static str, u64); 6] {
+        [
+            ("instances", self.instances),
+            ("clusters", self.clusters),
+            ("uniforms", self.uniforms),
+            ("physics", self.physics),
+            ("assets", self.assets),
+            ("other", self.other),
+        ]
+    }
+}
+
+/// Parts of [`UploadSplit`].
+#[derive(Clone, Copy)]
+enum Upload {
+    Instances,
+    Clusters,
+    Uniforms,
+    Physics,
+    Assets,
+    Other,
+}
+
+impl RenderCounters {
+    /// Counts `bytes` written into GPU buffers for `kind`.
+    fn upload(&mut self, kind: Upload, bytes: u64) {
+        self.upload_bytes += bytes;
+        let split = &mut self.upload_split;
+        *match kind {
+            Upload::Instances => &mut split.instances,
+            Upload::Clusters => &mut split.clusters,
+            Upload::Uniforms => &mut split.uniforms,
+            Upload::Physics => &mut split.physics,
+            Upload::Assets => &mut split.assets,
+            Upload::Other => &mut split.other,
+        } += bytes;
+    }
 }
 
 /// GPU time of each pass of the last frame whose results are known, in
@@ -3215,7 +3277,7 @@ impl SceneRenderer {
                 .write()
                 .map_err(|error| SceneRenderError(error.to_string()))?
                 .copy_from_slice(&lean_fields);
-            self.counters.upload_bytes += buffer.size();
+            self.counters.upload(Upload::Other, buffer.size());
             self.lean_fields = Some((lean_fields, buffer));
         }
         // Without water one zeroed entry moves nothing.
@@ -3251,7 +3313,7 @@ impl SceneRenderer {
                 .write()
                 .map_err(|error| SceneRenderError(error.to_string()))?
                 .copy_from_slice(&wave_data);
-            self.counters.upload_bytes += buffer.size();
+            self.counters.upload(Upload::Other, buffer.size());
             self.water_waves = Some((wave_data, buffer));
         }
         let render_instances = self.prepared_instances.as_ref().unwrap();
@@ -3376,7 +3438,8 @@ impl SceneRenderer {
                     render_instances,
                     &self.prepared_meshes,
                 )?;
-                self.counters.upload_bytes += draw_commands.size();
+                self.counters
+                    .upload(Upload::Instances, draw_commands.size());
                 let set = DescriptorSet::new(
                     self.descriptor_allocator.clone(),
                     self.cull_pipeline.layout().set_layouts()[0].clone(),
@@ -3661,7 +3724,7 @@ impl SceneRenderer {
             .transient
             .allocate_sized::<ShadowUpload>()
             .map_err(|error| SceneRenderError(error.to_string()))?;
-        self.counters.upload_bytes += shadow_upload.size();
+        self.counters.upload(Upload::Uniforms, shadow_upload.size());
         *shadow_upload
             .write()
             .map_err(|error| SceneRenderError(error.to_string()))? =
@@ -3838,7 +3901,8 @@ impl SceneRenderer {
             .transient
             .allocate_slice::<u32>(cluster_list.len() as DeviceSize)
             .map_err(|error| SceneRenderError(error.to_string()))?;
-        self.counters.upload_bytes += light_clusters.size();
+        self.counters
+            .upload(Upload::Clusters, light_clusters.size());
         light_clusters
             .write()
             .map_err(|error| SceneRenderError(error.to_string()))?
@@ -3960,7 +4024,7 @@ impl SceneRenderer {
                     .transient
                     .allocate_sized::<OcclusionParams>()
                     .map_err(|error| SceneRenderError(error.to_string()))?;
-                self.counters.upload_bytes += upload.size();
+                self.counters.upload(Upload::Uniforms, upload.size());
                 let forward = Vector3::from(forward).normalize();
                 *upload
                     .write()
@@ -4169,7 +4233,7 @@ impl SceneRenderer {
             let event_header = transient
                 .allocate_sized::<GpuEventHeader>()
                 .map_err(|error| SceneRenderError(error.to_string()))?;
-            self.counters.upload_bytes += event_header.size();
+            self.counters.upload(Upload::Physics, event_header.size());
             *event_header
                 .write()
                 .map_err(|error| SceneRenderError(error.to_string()))? =
@@ -4214,7 +4278,7 @@ impl SceneRenderer {
                     .write()
                     .map_err(|error| SceneRenderError(error.to_string()))?
                     .copy_from_slice(&command_uploads);
-                self.counters.upload_bytes += command_buffer.size();
+                self.counters.upload(Upload::Physics, command_buffer.size());
                 self.counters.physics_commands = command_uploads.len() as u32;
                 self.counters.physics_command_bytes = command_buffer.size();
             }
@@ -4228,7 +4292,8 @@ impl SceneRenderer {
                     .write()
                     .map_err(|error| SceneRenderError(error.to_string()))?
                     .copy_from_slice(&colliders);
-                self.counters.upload_bytes += colliders_buffer.size();
+                self.counters
+                    .upload(Upload::Physics, colliders_buffer.size());
             }
             let collider_tree_buffer = transient
                 .allocate_slice::<GpuColliderNode>(
@@ -4240,7 +4305,8 @@ impl SceneRenderer {
                     .write()
                     .map_err(|error| SceneRenderError(error.to_string()))?
                     .copy_from_slice(&collider_nodes);
-                self.counters.upload_bytes += collider_tree_buffer.size();
+                self.counters
+                    .upload(Upload::Physics, collider_tree_buffer.size());
             }
             let force_field_buffer = transient
                 .allocate_slice::<GpuForceFieldUpload>(
@@ -4252,7 +4318,8 @@ impl SceneRenderer {
                     .write()
                     .map_err(|error| SceneRenderError(error.to_string()))?
                     .copy_from_slice(&force_fields);
-                self.counters.upload_bytes += force_field_buffer.size();
+                self.counters
+                    .upload(Upload::Physics, force_field_buffer.size());
             }
             let observer_buffer = transient
                 .allocate_slice::<[f32; 4]>(observers.len().max(1) as u64)
@@ -4262,7 +4329,8 @@ impl SceneRenderer {
                     .write()
                     .map_err(|error| SceneRenderError(error.to_string()))?
                     .copy_from_slice(&observers);
-                self.counters.upload_bytes += observer_buffer.size();
+                self.counters
+                    .upload(Upload::Physics, observer_buffer.size());
             }
             let physics_set = DescriptorSet::new(
                 self.descriptor_allocator.clone(),
@@ -4349,7 +4417,7 @@ impl SceneRenderer {
                                 SceneRenderError(error.to_string())
                             })?
                             .copy_from_slice(&shader.params);
-                        self.counters.upload_bytes += params.size();
+                        self.counters.upload(Upload::Physics, params.size());
                     }
                     let writes = [
                         WriteDescriptorSet::buffer(0, physics.states.clone()),
@@ -4442,7 +4510,7 @@ impl SceneRenderer {
         // ponytail: an error between here and submit loses these copies and
         // leaves their images unwritten; re-queue them if that ever shows up.
         for (staging, image) in self.pending_texture_uploads.drain(..) {
-            self.counters.upload_bytes += staging.size();
+            self.counters.upload(Upload::Assets, staging.size());
             commands
                 .copy_buffer_to_image(CopyBufferToImageInfo::buffer_image(
                     staging,
@@ -5399,7 +5467,7 @@ impl SceneRenderer {
                 .map_err(|error| SceneRenderError(error.to_string()))?
                 [..instances.len()]
                 .copy_from_slice(&instances);
-            self.counters.upload_bytes += upload.size();
+            self.counters.upload(Upload::Instances, upload.size());
             let lights_2d = &render_world.lights_2d
                 [..render_world.lights_2d.len().min(MAX_LIGHTS_2D)];
             // The buffer cannot be empty, so one dark light stands in.
@@ -5433,7 +5501,7 @@ impl SceneRenderer {
                 .write()
                 .map_err(|error| SceneRenderError(error.to_string()))?
                 .copy_from_slice(&lights);
-            self.counters.upload_bytes += light_upload.size();
+            self.counters.upload(Upload::Other, light_upload.size());
             let edges_2d = &render_world.occluder_edges_2d[..render_world
                 .occluder_edges_2d
                 .len()
@@ -5451,7 +5519,7 @@ impl SceneRenderer {
                 .write()
                 .map_err(|error| SceneRenderError(error.to_string()))?
                 .copy_from_slice(edges);
-            self.counters.upload_bytes += edge_upload.size();
+            self.counters.upload(Upload::Other, edge_upload.size());
             let ambient = render_world.ambient_2d.unwrap_or([1.0; 3]);
             let push = SpritePush {
                 view_projection: camera.view_projection,
@@ -5515,7 +5583,7 @@ impl SceneRenderer {
                 .write()
                 .map_err(|error| SceneRenderError(error.to_string()))?
                 .copy_from_slice(&vertices);
-            self.counters.upload_bytes += upload.size();
+            self.counters.upload(Upload::Other, upload.size());
             commands
                 .set_viewport(0, [scene_viewport.clone()].into_iter().collect())
                 .map_err(|error| SceneRenderError(error.to_string()))?
@@ -6071,7 +6139,7 @@ impl SceneRenderer {
                     .write()
                     .map_err(|error| SceneRenderError(error.to_string()))?
                     .copy_from_slice(&vertices);
-                self.counters.upload_bytes += upload.size();
+                self.counters.upload(Upload::Other, upload.size());
                 let vertices = upload;
                 commands
                     .bind_pipeline_graphics(pipeline.clone())
@@ -6247,6 +6315,7 @@ impl SceneRenderer {
         let readback = std::mem::take(&mut self.readback_counters);
         self.counters = RenderCounters {
             upload_bytes: self.counters.upload_bytes,
+            upload_split: self.counters.upload_split,
             physics_commands: self.counters.physics_commands,
             physics_command_bytes: self.counters.physics_command_bytes,
             physics_dispatches: self.counters.physics_dispatches,
@@ -6625,8 +6694,10 @@ impl SceneRenderer {
             .copy_from_slice(&colliders);
         field_buffer.write().map_err(|e| error(&e))?[..fields.len()]
             .copy_from_slice(&fields);
-        self.counters.upload_bytes +=
-            collider_buffer.size() + field_buffer.size();
+        self.counters.upload(
+            Upload::Other,
+            collider_buffer.size() + field_buffer.size(),
+        );
         for batch in batches {
             // A sub-emitter reads its parent's slots, stepped just before.
             let parent = batch.parent.and_then(|(parent, burst)| {
@@ -6674,7 +6745,7 @@ impl SceneRenderer {
                 .write()
                 .map_err(|e| error(&e))?
                 .copy_from_slice(&batch.rows);
-            self.counters.upload_bytes += settings.size();
+            self.counters.upload(Upload::Other, settings.size());
             let set = DescriptorSet::new(
                 self.descriptor_allocator.clone(),
                 pipeline.layout().set_layouts()[0].clone(),
@@ -6765,10 +6836,13 @@ impl SceneRenderer {
                         skin.as_ref(),
                         morph,
                     )?;
-                    self.counters.upload_bytes += inputs.base.size()
-                        + inputs.joints.size()
-                        + inputs.weights.size()
-                        + inputs.morph.size();
+                    self.counters.upload(
+                        Upload::Assets,
+                        inputs.base.size()
+                            + inputs.joints.size()
+                            + inputs.weights.size()
+                            + inputs.morph.size(),
+                    );
                     match entry {
                         std::collections::hash_map::Entry::Occupied(
                             mut entry,
@@ -6806,8 +6880,8 @@ impl SceneRenderer {
                     *slot = *weight;
                 }
             }
-            self.counters.upload_bytes +=
-                matrices.size() + shape_weights.size();
+            self.counters
+                .upload(Upload::Other, matrices.size() + shape_weights.size());
             let set = DescriptorSet::new(
                 self.descriptor_allocator.clone(),
                 pipeline.layout().set_layouts()[0].clone(),
@@ -7149,8 +7223,10 @@ impl SceneRenderer {
                 &**prepared.indices.buffer(),
                 &format!("{name} indices"),
             );
-            self.counters.upload_bytes +=
-                prepared.vertices.size() + prepared.indices.size();
+            self.counters.upload(
+                Upload::Assets,
+                prepared.vertices.size() + prepared.indices.size(),
+            );
             self.prepared_meshes.insert(key, prepared);
         }
         self.capacity.missing_meshes = self
@@ -7495,7 +7571,7 @@ impl SceneRenderer {
             uploads,
         )
         .map_err(|error| SceneRenderError(error.to_string()))?;
-        self.counters.upload_bytes += buffer.size();
+        self.counters.upload(Upload::Uniforms, buffer.size());
         name_object(&**buffer.buffer(), "Lights");
         let uniform = match (render_world.ambient_light, render_world.sky_light)
         {
@@ -7604,7 +7680,7 @@ impl SceneRenderer {
                     .write()
                     .map_err(|error| SceneRenderError(error.to_string()))?
                     .copy_from_slice(&prepared.packed);
-                self.counters.upload_bytes += bytes;
+                self.counters.upload(Upload::Instances, bytes);
                 prepared.instances = upload;
                 return Ok(());
             }
@@ -7989,7 +8065,7 @@ impl SceneRenderer {
             .write()
             .map_err(|error| SceneRenderError(error.to_string()))?
             .copy_from_slice(&instances);
-        self.counters.upload_bytes += upload.size();
+        self.counters.upload(Upload::Instances, upload.size());
         let refractive = instances[blended_start..]
             .iter()
             .any(|instance| instance.transmission[0] > 0.0);
@@ -8078,7 +8154,8 @@ impl SceneRenderer {
             .write()
             .map_err(|error| SceneRenderError(error.to_string()))?
             .fill(0);
-        self.counters.upload_bytes += upload.size() + occlusion.size();
+        self.counters
+            .upload(Upload::Instances, upload.size() + occlusion.size());
         prepared.cull = Some(upload);
         prepared.occlusion = Some(occlusion);
         Ok(())
@@ -8139,7 +8216,7 @@ impl SceneRenderer {
             write[0] = VisibleInstance { instance_index: 0 };
             write[..list.len()].copy_from_slice(&list);
         }
-        self.counters.upload_bytes += upload.size();
+        self.counters.upload(Upload::Instances, upload.size());
         prepared.visibility = Some(PreparedVisibility {
             clip: clip_key,
             list: upload,
@@ -8666,8 +8743,10 @@ impl SceneRenderer {
             }
             _ => None,
         };
-        self.counters.upload_bytes +=
-            states.size() + instructions.size() + rules.size() + shapes.size();
+        self.counters.upload(
+            Upload::Physics,
+            states.size() + instructions.size() + rules.size() + shapes.size(),
+        );
         name_object(&**states.buffer(), "GPU physics states");
         name_object(&**instructions.buffer(), "GPU physics instructions");
         name_object(&**rules.buffer(), "GPU physics rules");
@@ -18009,6 +18088,13 @@ mod tests {
             "{counters:?}"
         );
         assert!(counters.upload_bytes > 0, "{counters:?}");
+        // Every upload site names its part.
+        let split = counters.upload_split.parts();
+        assert_eq!(
+            split.iter().map(|(_, bytes)| bytes).sum::<u64>(),
+            counters.upload_bytes,
+            "{split:?}"
+        );
         assert!(counters.gpu_memory_bytes > 0, "{counters:?}");
         // In-use bytes, not the blocks the pools reserved.
         let reserved: u64 = scene
