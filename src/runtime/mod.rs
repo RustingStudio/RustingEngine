@@ -233,6 +233,10 @@ pub struct App {
     /// the time they simulate; see [`App::update`].
     overloaded: bool,
     overload_reported: bool,
+    /// Consecutive frames that hit the fixed-step cap with a step's worth of
+    /// time still owed: real time is being dropped, even when the CPU steps
+    /// are fast (a GPU-bound frame).
+    behind_frames: u32,
 }
 
 impl Default for App {
@@ -290,6 +294,7 @@ impl Default for App {
             snapshot_types: snapshot::SnapshotTypes::default(),
             overloaded: false,
             overload_reported: false,
+            behind_frames: 0,
         };
         snapshot::register_engine_types(&mut app.snapshot_types);
         app.add_event::<ClickEvent>();
@@ -818,7 +823,11 @@ impl App {
             recorder.frame_hashes(&self.world, fixed_steps);
         }
         let physics = start.elapsed();
-        let cap = self.world.resource::<TimeControl>().max_fixed_steps;
+        let control = self.world.resource::<TimeControl>();
+        let cap = control.max_fixed_steps;
+        let behind =
+            fixed_steps >= cap.max(2) && control.accumulator() >= fixed_delta;
+        self.behind_frames = if behind { self.behind_frames + 1 } else { 0 };
         let slow = physics > fixed_delta.saturating_mul(fixed_steps);
         // Enter slow motion only on a capped frame; leave it once the steps
         // keep up again.
@@ -826,10 +835,13 @@ impl App {
             self.overloaded =
                 slow && (self.overloaded || fixed_steps >= cap.max(2));
         }
-        if self.overloaded && !self.overload_reported {
+        // One hitch leaves backlog for a frame or two; a few capped frames
+        // in a row mean the game cannot keep up.
+        let falling_behind = self.behind_frames >= 4;
+        if (self.overloaded || falling_behind) && !self.overload_reported {
             self.overload_reported = true;
             eprintln!(
-                "warning: {fixed_steps} fixed steps took {physics:.0?} but simulate {:.0?}; the game now runs in slow motion. A debug build of the engine is the usual cause: add `[profile.dev.package.\"*\"] opt-level = 3` to the game's Cargo.toml, or use fewer bodies.",
+                "warning: frames run {fixed_steps} fixed steps (CPU {physics:.0?}) and still fall behind the {:.0?} they simulate; the game now runs in slow motion. In a debug build of the engine, add `[profile.dev.package.\"*\"] opt-level = 3` to the game's Cargo.toml; otherwise use fewer bodies.",
                 fixed_delta.saturating_mul(fixed_steps)
             );
         }

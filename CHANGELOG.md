@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- The slow-motion warning also prints when frames keep hitting the fixed-step cap while the CPU steps are fast, as in a GPU-bound scene with 100K bodies.
+
 ## [2.5.7] - 2026-10-16
 
 Needs `rusting-core` 0.3.0, which adds `RuntimeInput::scroll`, `record_scroll` and `cursor_capture_asked` and the `RenderSettings::max_texture_size` field (a new public field, so struct literals of `RenderSettings` need `..Default::default()`).

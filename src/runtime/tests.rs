@@ -154,6 +154,29 @@ fn fixed_steps_slower_than_real_time_fall_back_to_slow_motion() {
     assert_eq!(time.real_delta, Duration::from_millis(50));
 }
 
+#[test]
+fn capped_frames_that_fall_behind_warn_even_with_fast_steps() {
+    let mut app = EngineBuilder::new()
+        .fixed_delta(Duration::from_millis(10))
+        .max_fixed_steps(4)
+        .build()
+        .unwrap();
+    // One hitch catches up within a frame or two: no warning.
+    app.update(Duration::from_millis(500)).unwrap();
+    for _ in 0..6 {
+        app.update(Duration::from_millis(10)).unwrap();
+    }
+    assert!(!app.overload_reported);
+    // Every frame owes 50 steps but runs 4, as in a GPU-bound frame. The
+    // steps are fast, so stepping stays unchanged; only the warning prints.
+    let steps = (0..4)
+        .map(|_| app.update(Duration::from_millis(500)).unwrap().fixed_steps)
+        .collect::<Vec<_>>();
+    assert_eq!(steps, [4, 4, 4, 4]);
+    assert!(app.overload_reported);
+    assert!(!app.overloaded);
+}
+
 fn slow(_: ResMut<Counts>) {
     std::thread::sleep(Duration::from_millis(2));
 }
