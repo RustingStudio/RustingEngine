@@ -715,6 +715,11 @@ void main() {
                 }
             }
         }
+        // Clusters hold whole range spheres, so many lights here are out of
+        // range or outside their cone; they would add exactly zero.
+        if (attenuation <= 0.0) {
+            continue;
+        }
         if (index + 1u == camera.light_info.y && (v_alpha.z & 2u) != 0u) {
             attenuation *= shadow_factor(normalize(v_normal));
         }
