@@ -1234,6 +1234,10 @@ of `post_effects.rs` found only `Arc` clones.
   - Gate: `screens` at `--screens 6 --bears 5000 --bear-updates 500` falls
     at least 25% (median of 3), feed upload bytes reported and falling;
     screen-feed tests and golden images unchanged.
+  Split into P4a and P4b.
+  - [x] **P4a** Count feed uploads in `screen_counters` and the report.
+  - [ ] **P4b** Feeds reuse the main renderer's packed instance buffer.
+  - P4a Done: `render_screens` adds each feed's `upload_bytes` to `screen_counters`, and render_bench reports the total as `screen_upload_bytes` (`upload_bytes` still means the main view, so baselines compare). Before, feed uploads were not counted anywhere. `render_bench eco --screens 6 --bears 5000 --bear-updates 500` (`target/perf-loop/p4a-after.*`, `strata` on the GPU): the main view uploads 1.53 MB a frame, the six feeds 7.75 MB a frame (5x), which is the instance buffer once per feed; `screens` 2.95 ms. Counters are exact, so one run. Test: `benchmark_counts_screen_feeds_and_bears_apart` now also checks `screen_upload_bytes > 0`. Full check passed (2686 tests).
 
 - [x] **P5 The scene light loop shades lights that cannot reach the pixel.**
   - The problem: the cluster loop in `scene.frag` (`:655-742`) computes
@@ -1276,3 +1280,4 @@ of `post_effects.rs` found only `Arc` clones.
 - 2026-10-17 00:40 M3 split into M3a-M3h; M3a done (render_bench `--lights N`; 256 lights take Scene from 1.5 to 5.0 ms on Eco), commit follows 6cc0442; next discovery sweep 3.
 - 2026-10-17 00:55 M3a committed (53eae9b). Discovery sweep 3 (benchmarks, Nsight on 6 camera screens, audit of `post_effects.rs`): added P4 (screen feeds repack instances, shadows and clusters per feed) and P5 (light loop shades zero-attenuation lights); next P5.
 - 2026-10-17 01:20 P5 done (light loop skips zero-attenuation lights; Scene at 256 lights 5.17 to 3.67 ms), commit follows a233240; next P4.
+- 2026-10-17 01:35 P4 split into P4a-P4b; P4a done (feed uploads counted: 7.75 MB a frame for 6 feeds against 1.53 MB in the main view), commit follows a15ff8b; next P4b.

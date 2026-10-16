@@ -137,6 +137,10 @@ pub struct RenderBenchmarkReport {
     pub screen_draws: u32,
     #[serde(default)]
     pub screen_triangles: u64,
+    /// Bytes the camera-screen feeds uploaded over the run; `upload_bytes`
+    /// leaves them out.
+    #[serde(default)]
+    pub screen_upload_bytes: u64,
     /// Busiest GPU's load in percent before and after the run, when the
     /// driver reports it; another process's load skews the times. The
     /// value after covers the last second of this run too.
@@ -532,6 +536,7 @@ pub fn run_render_benchmark_with(
         let screen = renderer.screen_counters();
         report.screen_draws = report.screen_draws.max(screen.draws);
         report.screen_triangles = report.screen_triangles.max(screen.triangles);
+        report.screen_upload_bytes += screen.upload_bytes;
         let counters = renderer.render_counters();
         report.draws = report.draws.max(counters.draws);
         report.dispatches = report.dispatches.max(counters.dispatches);
@@ -759,6 +764,7 @@ mod tests {
         )
         .unwrap();
         assert!(report.screen_draws > 0 && report.screen_triangles > 0);
+        assert!(report.screen_upload_bytes > 0);
         let phase = |name: &str| {
             report.cpu_phases_ms.iter().find(|p| p.0 == name).unwrap().1
         };
