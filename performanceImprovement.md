@@ -310,7 +310,7 @@ known issue noted in its test.
   - [x] **M2c** The windowed bench line counts extraction twice: `record_bench_work`
     adds the update wall time, which already includes `render_extract`.
     The line then claims "bound: cpu" with only 0.27 ms of GPU.
-  - [ ] **M2d** Add the CPU phase split (fixed, update, post_update, extract, prepare,
+  - [x] **M2d** Add the CPU phase split (fixed, update, post_update, extract, prepare,
     record) to `RenderBenchmarkReport`.
   - [ ] **M2e** `gpu_memory_bytes` reads 1 GiB on every run: it measures allocator
     blocks, not use. Report the bytes actually allocated.
@@ -341,6 +341,11 @@ known issue noted in its test.
   - [ ] **M2n** render_bench enables `ext_debug_utils` in release whenever the driver
     has it (`rendering/mod.rs:228-243`). Turn it on only with the
     `validation` feature, so the bench measures what games run.
+  - M2d Done: `render_bench eco` reports had no phase split. After,
+    `cpu_phases_ms` (mean ms): fixed 0.179, update 0.022, post_update
+    0.049, extract 0.099, prepare 0.092, record 0.200; fixed + extract +
+    prepare + record = 0.570, the `cpu_time` mean. Test:
+    `benchmark_records_every_metric_along_the_camera_path` (gpu-tests).
   - M2c Done: `RUSTING_BENCH_FRAMES=600 physics_bench falling 10000`,
     medians of 3 (strata CUDA job on the GPU): `cpu_p50_ms` 1.15 before,
     above the 0.83 ms frame p50, so impossible; 0.69 after, below the
@@ -1076,3 +1081,4 @@ Already fine, so do not redo these:
 - 2026-10-16 18:40 M2a done (baseline compare, JSON stdout, driver drift warnings); full check passed; next M2b.
 - 2026-10-16 19:00 M2b done (per-tick CPU fixed and GPU Physics on the perf line), commit follows 416abaa; next M2c.
 - 2026-10-16 19:20 M2c done (bench CPU no longer counts extraction twice), commit follows 6d76b63; next M2d.
+- 2026-10-16 19:40 M2d done (cpu_phases_ms in RenderBenchmarkReport), commit follows bc5bcd5; next M2e.
