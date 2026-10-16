@@ -87,6 +87,10 @@ pub struct RenderBenchmarkReport {
     pub gpu_time: TimeStats,
     /// Mean GPU time per pass, by pass label.
     pub gpu_passes_ms: Vec<(String, f64)>,
+    /// Mean CPU time per frame phase: `fixed`, `update`, `post_update`,
+    /// `extract`, `prepare` and `record`.
+    #[serde(default)]
+    pub cpu_phases_ms: Vec<(String, f64)>,
     pub draws: u32,
     pub dispatches: u32,
     pub triangles: u64,
@@ -271,6 +275,28 @@ impl RenderBenchmarkReport {
     }
 }
 
+/// Names of [`RenderBenchmarkReport::cpu_phases_ms`], in frame order.
+const CPU_PHASES: [&str; 6] = [
+    "fixed",
+    "update",
+    "post_update",
+    "extract",
+    "prepare",
+    "record",
+];
+
+/// `timings` in the order of [`CPU_PHASES`].
+fn cpu_phases(timings: &CpuFrameTimings) -> [Duration; CPU_PHASES.len()] {
+    [
+        timings.physics,
+        timings.update,
+        timings.post_update,
+        timings.extraction,
+        timings.preparation,
+        timings.recording,
+    ]
+}
+
 /// Renders `frames` frames of the fixed benchmark scene and camera path at
 /// `extent` and `quality` into an offscreen image.
 pub fn run_render_benchmark(
@@ -355,6 +381,7 @@ pub fn run_render_benchmark_with(
     let mut cpu_times = Vec::with_capacity(frames as usize);
     let mut gpu_times = Vec::with_capacity(frames as usize);
     let mut passes: Vec<(String, Duration, u32)> = Vec::new();
+    let mut phases = [Duration::ZERO; CPU_PHASES.len()];
     for frame in 0..frames {
         let start = Instant::now();
         // Only traffic is measured; gameplay never reads these.
@@ -396,6 +423,9 @@ pub fn run_render_benchmark_with(
         cpu_times.push(
             cpu.physics + cpu.extraction + cpu.preparation + cpu.recording,
         );
+        for (total, time) in phases.iter_mut().zip(cpu_phases(&cpu)) {
+            *total += time;
+        }
         // Pass times lag a frame or two; each completed frame counts once
         // it is read, so the samples cover all but the last frames.
         let gpu = renderer.gpu_pass_times();
@@ -437,6 +467,14 @@ pub fn run_render_benchmark_with(
     report.frame_time = TimeStats::from_samples(&frame_times);
     report.cpu_time = TimeStats::from_samples(&cpu_times);
     report.gpu_time = TimeStats::from_samples(&gpu_times);
+    report.cpu_phases_ms = CPU_PHASES
+        .iter()
+        .zip(phases)
+        .map(|(name, total)| {
+            let mean = total.as_secs_f64() * 1e3 / f64::from(frames.max(1));
+            ((*name).to_owned(), mean)
+        })
+        .collect();
     report.gpu_passes_ms = passes
         .into_iter()
         .map(|(label, total, count)| {
@@ -562,5 +600,17 @@ mod tests {
         // 1 sun + 24 point lights fit Eco's 256.
         assert_eq!(report.dropped_lights, 0);
         assert!(report.regressions(&report).is_empty());
+        let phases: Vec<_> = report
+            .cpu_phases_ms
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(phases, CPU_PHASES);
+        // Every phase that runs work in this scene took time.
+        for (name, ms) in &report.cpu_phases_ms {
+            if *name != "update" {
+                assert!(*ms > 0.0, "{name}: {:?}", report.cpu_phases_ms);
+            }
+        }
     }
 }
