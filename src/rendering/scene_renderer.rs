@@ -2930,12 +2930,14 @@ impl SceneRenderer {
             let counters = feed.renderer.render_counters();
             self.screen_counters.draws += counters.draws;
             self.screen_counters.triangles += counters.triangles;
+            self.screen_counters.upload_bytes += counters.upload_bytes;
         }
         Ok(future)
     }
 
-    /// Draws and triangles of the camera-screen feeds drawn by the last
-    /// [`Self::render_screens`]; [`Self::render_counters`] leaves them out.
+    /// Draws, triangles and upload bytes of the camera-screen feeds drawn
+    /// by the last [`Self::render_screens`]; [`Self::render_counters`]
+    /// leaves them out.
     pub fn screen_counters(&self) -> RenderCounters {
         self.screen_counters
     }
