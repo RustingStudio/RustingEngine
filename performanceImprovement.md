@@ -1,0 +1,1051 @@
+# Performance improvement plan for v2.6.0
+
+Goal: v2.6.0 is a performance release. This file is the backlog. It came
+from two rounds of work on `main` at `0291d2a` (v2.5.7):
+- Round 1: five code audits (render CPU, GPU passes and shaders, CPU
+  simulation, loading/startup/editor) and a measured baseline on an RTX 3060.
+- Round 2: an Nsight Systems profile, a bisect of 8 history points, stress
+  and load measurements, and two more audits (uncovered subsystems and
+  codebase-wide patterns). See "Round 2 findings".
+
+Line numbers are at that commit and drift as items land.
+
+Item ID prefixes: M measure, G GPU physics and passes, R render CPU, S CPU
+simulation, L load and editor (round 1); N profiler, B bisect, T measurement,
+U subsystem audit, X codebase-wide audit (round 2).
+
+Work it like `roadmap.md`: claim an item (`scripts/lane.sh claim "<ID>"`),
+one item per commit, and record before/after numbers next to the checkbox.
+
+## Ground rules
+
+- Every item needs a before and after number from the same machine and
+  driver, or a test that proves the work went away (counter, call count,
+  allocation count). "Feels faster" is not evidence.
+- Physics changes keep the AGENTS.md determinism rules. Hashes must stay
+  bit-identical, except where an item says it deliberately re-records them
+  once (S5).
+- Bit-identical guards for simulation work:
+  - `regression_scenes_repeat_their_recorded_results` (physics_suite)
+  - `cpu_physics_is_deterministic_and_ignores_gpu_bodies`
+  - `cpu_physics_matches_bit_for_bit_whatever_the_render_frame_rate`
+  - `broad_phase_finds_the_same_pairs_as_testing_every_pair`
+  - `moving_part_of_a_hierarchy_matches_a_full_rebuild_bit_for_bit`
+  - the GPU determinism and tick-hash gpu-tests
+- Render changes keep the golden-image gpu-tests unchanged unless the item
+  is a deliberate quality trade (G6).
+- `scene_renderer.rs` is 27k lines. Keep render items in the render lane,
+  in sequence, to avoid merge conflicts.
+- GPU benchmarks run through `flock /tmp/rusting-gpu.lock`, one at a time,
+  on an otherwise idle GPU.
+
+## Baseline (RTX 3060, NVIDIA 615.78.08, 1080p, release, 2026-10-16)
+
+Raw files from this run: the session scratchpad `perf/` folder. M1 moves
+them into `benchmarks/`.
+
+### render_bench (600 frames, p95 ms)
+
+| Quality | Frame | CPU | GPU | Physics pass | Scene pass | Draws | Dispatches | Upload bytes |
+|---|---|---|---|---|---|---|---|---|
+| Eco, v1.4.0 stored baseline (driver 615.71.09) | 3.0 | 0.23 | 2.2 | 0.76 | 1.02 | 21 | 4 | 0.74 MB |
+| Eco, now | 8.7 | 1.6 | 5.2 | 2.27 | 1.51 | 13 | 15 | 43.0 MB |
+| Balanced, now | 11.5 | 1.75 | 6.2 | 2.33 | 1.64 | 19 | 16 | 43.0 MB |
+| High, now | 11.7 | 1.72 | 6.4 | 2.35 | 1.66 | 23 | 16 | 43.0 MB |
+
+On the Balanced and High rows, the passes not shown are SceneColor (0.27 ms)
+and Transparent (0.57 ms).
+
+**Correction from round 2: the stored v1.4.0 row is not a real baseline.**
+The bisect rebuilt `5d9f7b4` (v1.4.0) and measured Physics 5.54 ms, 5
+dispatches and frame p95 9.21 ms. The stored row says 0.76 ms and 4
+dispatches, so it was recorded before that commit's final shaders. Its CPU
+p95 of 0.23 ms does not reproduce either: the same commit measures 0.66 ms
+today. Compare against the "now" rows, not against v1.4.0.
+
+What really changed since v1.4.0 (bisect, Eco):
+- Physics: 5.5 ms at v1.4.0 (correctly rounded `sim_math`), 23 ms at v2.0.2
+  (`CONTACT_ROUNDS = 4`), 1.6 ms after fb4f83d (oversized pass), 1.95 ms now.
+  Both cost increases were made for correctness.
+- Upload: 0.74 MB to 43 MB came from clustered lighting (`5790146`), not from
+  instances. `--no-bodies` still uploads 71 KB a frame (T1). Moving instances
+  is a separate cost (T2).
+- Triangles and draws follow features (point shadows, Eco light budget).
+
+### physics_bench (windowed, GPU bodies, per 60 Hz tick)
+
+The window runs at 600-900 fps with vsync off, so only about 1 frame in 10
+runs a tick. Its printed "ms/frame" is mostly render-loop cost. The
+numbers below come from `RUSTING_PERF=1` lines that contained a Physics
+pass.
+
+| Scene | Bodies | GPU Physics per tick | CPU fixed per tick | Extract per frame | First frame |
+|---|---|---|---|---|---|
+| falling, debris | 10,000 | 2.0-2.5 ms | ~0 | 0.6-0.8 ms | 2.5 s |
+| debris | 100,000 | ~30 ms | ~2.4 ms | 4.8-8.7 ms | 13-17 s |
+| mixed | 100,000 | ~35 ms | ~7.3 ms | 7.2-7.7 ms | |
+
+- **GPU physics has a floor of about 2 ms per tick** that barely moves
+  from 1K to 10K bodies. This floor is the top GPU cost of the render
+  bench. Round 2 explained it (M4): the contacts dispatch is about 90% of
+  the pass, and it runs once per contact round (4 rounds, about 0.37 ms
+  each). Correctly rounded `sim_math` makes each round about 30% slower.
+  The dispatch count and the gaps between dispatches cost almost nothing.
+- At 100K, each frame hits the cap of 8 ticks (`MAX_PHYSICS_STEPS_PER_FRAME`)
+  and takes about 250 ms. The game therefore runs in slow motion at about
+  0.5x real time. The slow-motion warning in `runtime/mod.rs` never printed.
+- Per tick, 100K is close to the 34-42 ms the roadmap recorded. The 100K
+  problem is the per-tick cost multiplied by the cap, not a 100K regression.
+- Rendering stays cheap at 100K: the Scene pass takes 0.6-1.9 ms for 100K
+  cubes.
+- Extraction costs about 70 ns per entity, and it is the largest CPU phase
+  in a steady scene (R11, R13).
+
+### Other findings from the measurement
+
+- Eco mean frame time is 6.84 ms, but CPU plus GPU is only 4.92 ms. The
+  Nsight trace explains the missing 1.9 ms:
+  - The bench waits on a fence at the end of every frame
+    (`rendering/benchmark.rs:345-360`). Frame time is therefore CPU + GPU,
+    not the larger of the two.
+  - 0.6-1.0 ms of GPU work has no timestamp: render-pass clears and
+    resolves, layout transitions, and skinning and particle
+    `record_compute` (`scene_renderer.rs:4652-4661`).
+  - About 0.2 ms of CPU is outside `cpu_time`: `render_screens`,
+    `take_completed_*`, and flush and submit.
+  - Submit latency is 0.13-0.38 ms.
+  - The first frame takes 313 ms (one `vkAllocateMemory` of 251 ms), which
+    adds about 0.5 ms to the 600-frame mean.
+- On High, `--no-bodies` leaves about 6 ms per frame that no measured phase
+  covers (T5).
+- **GPU contention.** Jobs outside our lock (strata CUDA, llama-server,
+  Steam, firefox) kept the GPU 6-100% busy during round 2. Identical Eco
+  runs gave frame p95 6.33, 13.34 and 13.50 ms. Counters are exact; GPU
+  times are not. Record new baselines only on an idle GPU (T11).
+
+### v2.6.0 acceptance gates
+
+These are milestone gates, not tasks (roadmap "Performance numbers").
+
+- render_bench Eco, RTX 3060: frame p95 ≤ 3.0 ms (from 8.7). Physics pass
+  ≤ 0.5 ms (from 2.27). Upload ≤ 1 MB per run (from 43 MB). The upload
+  gate needs T1, because the bench camera moves every frame. Eco
+  `--no-bodies` already reaches 2.40 ms, so the frame gate depends mostly
+  on physics.
+- render_bench High: frame p95 ≤ 4.0 ms (from 11.7).
+- GPU physics: ≤ 0.5 ms per tick at 10K (from about 2.3 ms), and ≤ 8 ms per
+  tick at 100K (from about 30 ms), so 100K runs in real time at 60 Hz
+  without hitting the 8-tick cap. First frame at 100K ≤ 2 s (from 13-17 s).
+- physics_suite (CPU solver): mean step at least 2x faster on every scene.
+- Stress scenes from M3 get a baseline first. Each must then improve at
+  least 3x, or be shown to be already bound by the hardware.
+- Editor on a 10K-entity scene:
+  - idle frame ≤ 4 ms
+  - undo ≤ 50 ms
+  - save ≤ 200 ms
+  - history memory ≤ 10x one snapshot
+- Round 2 gates:
+  - Windowed 50K static entities: CPU ≤ 1 ms per frame (from 5.47 ms).
+  - render_bench `--bears 50000 --bear-updates 50`: upload ≤ 100 KB per frame
+    (from 12.3 MB).
+  - Peak RSS of render_bench Eco ≤ 400 MiB (from about 1.2 GB).
+  - `rusting validate` on 50K entities ≤ 700 ms (from 2.15 s).
+  - Engine library test suite ≤ 90 s wall time (from 209 s).
+
+## Round 2 findings (2026-10-16)
+
+Raw output is in the session scratchpad (`perf/nsys`, `perf/bisect`,
+`perf/more`, `perf/audit`). M1 moves what is worth keeping into
+`benchmarks/`. GPU times in this round were measured on a contended GPU, so
+read them as ranges. Counters and CPU profiles are reliable.
+
+### Where the CPU time goes (Nsight, frame-pointer build)
+
+render_bench Eco, main thread, about 1.1 ms CPU per frame (inclusive %):
+
+| % | Function | Item |
+|---|---|---|
+| 15.6 | `record_state_hash` (`state_hash.rs:354`) | S1 |
+| 11.4 | vulkano `AutoCommandBufferBuilder::build` (auto-sync tracking) | N8 |
+| 11.4 | `extract_render_world` (`render_world.rs:384`) | R13 |
+| 7.8 | `QueryState::new`, about 35 per frame | R13 |
+| 4.3 | `DescriptorSet::new` and update | X7 |
+| 3.8 | `render_screens` with zero screens | N6 |
+| 3.45 | `propagate_transforms` | S4 |
+| 3.3 | `simple_gpu_physics_signature` | N5 |
+| 2.5 | `step_cpu_physics` / `gather_bodies` with no CPU bodies | N4 |
+| 2.2 | `renderables_changed` | R11 |
+| 1.95 | `stream_gpu_bodies` | N3 |
+| 1.8 | `PreparedGpuPhysics::clone`; `build_light_clusters` | R12; R10 |
+| 1.6 | `step_soft_bodies` with no soft bodies | N2 |
+| 1.5 | `update_skins` with no skins | N7 |
+
+libc malloc, free and memcpy take 18% of the samples, and the Bevy
+multithreaded executor about 17%.
+
+physics_bench debris 100K, steady state, about 36 ms CPU per frame:
+
+| ms/frame | Function | Item |
+|---|---|---|
+| 10.8 | `stream_gpu_bodies` sorts and writes every body, with no budget | N3 |
+| 9.0 | `step_soft_bodies` builds and sorts a collider per body, with no soft bodies | N2 |
+| 6.3 | `extract_render_world` | R13 |
+| 4.2 | `gather_bodies` mirrors every GPU body into the CPU world | N4 |
+| 4.7 | `simple_gpu_physics_signature` plus its hasher | N5 |
+| 2.1 | `render_screens` clones `PreparedGpuPhysics` with zero screens | N6 |
+| 1.7 | `renderables_changed` | R11 |
+| 1.25 | `update_skins` with no skins | N7 |
+
+The state hash is off in the game runner, so S1 does not apply here. Of
+these, N2-N7 are about 30 ms per frame, and most are early-outs.
+
+**The 100K spawn (13-17 s) is one O(n²) name check.** 98% of the first
+frame is `find_named_entity` (`project_runner.rs:4127-4153`), called from
+`spawn_renderable` (`:1060`). A new name always misses `SceneNameIndex`, and
+the miss falls back to a scan of every `Name` (N1).
+
+### GPU physics per dispatch (patched timestamps)
+
+| Scene | Contacts per round | Oversized per round | Grid per round | Physics | Hash | Pass |
+|---|---|---|---|---|---|---|
+| Eco, about 1K bodies | 0.37-0.66 ms | 0.015-0.023 ms | 0.006-0.008 ms | 0.013-0.018 ms | 0.005 ms | 1.90-2.01 ms |
+| debris 100K | 49.6-51.0 ms | 7.75-8.15 ms | 2.06-2.42 ms | 1.05 ms | 2.94 ms | 253.6 ms |
+
+Experiments, all in scratch copies:
+
+| Change | Result |
+|---|---|
+| Remove the two `atomicAdd` on `event_header` (`physics_contacts.comp:308-309`), 100K | contacts 50 to 33.6 ms per round; GPU frame 255 to 175.5 ms (-31%) |
+| 1, 2, 4 contact rounds, Eco | 0.46, 0.81, 1.56-1.83 ms |
+| Native `sim_recip`/`sim_rsqrt`/`sim_sqrt`, 4 rounds, Eco | 1.17-1.19 ms (-30%) |
+| Native math, 1 round, Eco | 0.33 ms |
+
+At HEAD the contact pass sees 71,512 hash-collision candidates a frame in
+Eco, about 18 wasted neighbour tests per body per round (B4). Hardware GPU
+counters need admin rights here (`RmProfilingAdminOnly`), so occupancy and
+memory stalls are not split.
+
+### Stress and scaling (render_bench, 1080p, 600 frames)
+
+| Run | Frame mean | CPU mean | GPU p95 | Draws | Triangles | Upload per frame | Peak RSS |
+|---|---|---|---|---|---|---|---|
+| Eco | 5.33 ms | 0.77 ms | 4.39 ms | 13 | 142,768 | 72 KB | 1.2 GB |
+| Eco `--no-bodies` | 1.85 ms | 0.43 ms | 1.20 ms | 13 | 112,960 | 71 KB | 1.16 GB |
+| Eco 50K bears | 14.1-17.7 ms | 3.1-3.7 ms | 9.9-14.4 ms | 241 | 11.8M | 97 KB | 1.23 GB |
+| Eco 50K, 1 or 50 or 5000 updates | 14.2-16.2 ms | 4.3-4.9 ms | 8.9-9.9 ms | 241 | 11.8M | 12.3 MB | 1.26 GB |
+| Eco 100K, 100 updates | 20.5 ms | 7.0 ms | 11.3 ms | 241 | 16.8M | 24.3 MB | 1.28 GB |
+| Eco `--screens 6` | 14.1 ms | 0.86 ms | 11.8 ms | 27 | 142,924 | 72 KB | 1.36 GB |
+| High | 11.3 ms | 0.85 ms | 15.3 ms | 23 | 239,648 | 72 KB | 1.24 GB |
+| High `--no-bodies` | 9.42 ms | 1.03 ms | 2.20 ms | 23 | 212,440 | 71 KB | 1.17 GB |
+| High 50K bears | 82 ms | 4.1 ms | 92.6 ms | 376 | 25.8M | 97 KB | 1.39 GB |
+
+- Each static bear costs about 47 ns of CPU.
+- Moving any number of bears re-uploads all of them: 240 B times the
+  instance count, plus a flat 1.1 ms of CPU at 50K (T2).
+- The High shadow pass at 50K bears took 56.2, 60.4, 5.5 and 3.2 ms in four
+  runs with identical counters (T4).
+- `--screens 6` reports almost the same triangles as no screens, and
+  `cpu_time` misses the screen work (T6).
+
+### CPU solver (physics_suite, mean step)
+
+| Scene | Step | Scene | Step |
+|---|---|---|---|
+| stacking_stability (20) | 153.5 µs | character_stairs (10) | 86.3 µs |
+| joint_chain (20) | 126.8 µs | **buoyancy_sort (16)** | **46.8 ms** |
+| ccd_bullets (400) | 2.27 ms | sheet_catch (16) | 7.93 ms |
+| cloth_hang (40) | 9.97 ms | **jelly_raft (16)** | **40.4 ms** |
+| fluid_drop (1000) | 2.17 ms | stacking 2d (20) | 96.2 µs |
+| vehicle_stress (25) | 127.3 µs | joint_chain 2d (20) | 230.3 µs |
+| fracture_drop (50) | 1.09 ms | ccd_bullets 2d (400) | 2.23 ms |
+| ragdoll_pile (100) | 1.69 ms | articulated_chain (20) | 591.4 µs |
+
+stacking_stability shows a drift of 66.27 m (the stack falls over). This is a
+known issue noted in its test.
+
+### Startup, load and memory
+
+| Measure | 10K entities | 50K entities |
+|---|---|---|
+| `validate` | 372.8 ms | 2.15 s |
+| `lint` | 95.4 ms | 504.7 ms |
+| `cook` | 461 ms | 2.41 s |
+| warm `run --ticks 1` | 852 ms | 3.51 s |
+| headless first playable frame | 107-118 ms | 485-494 ms |
+| headless steady tick | 2.0 ms | 12.0 ms |
+| windowed CPU p50 (0-552 triangles drawn) | 1.34 ms | 5.47 ms |
+| headless RSS | 47 MiB | 137 MiB |
+
+- A new project's first `rusting run` takes 131 s and 902 s of CPU to build
+  the engine. The first `--release` run adds 105 s. A scene-only edit
+  rebuilds the game in 7.1 s (T9).
+- Any windowed run uses about 1.2 GB RSS, because each of about 9
+  `StandardMemoryAllocator`s maps 256 MiB blocks (T3).
+- No leak was found over 90 s runs at 10K and 100K bodies.
+- One test, `regression_scenes_repeat_their_recorded_results`, takes 191 s
+  of the 209 s library suite. Tests build at opt-level 0 (T13, X1).
+
+## Phase 0: measure first (lane: tools, M4 in physics)
+
+- [ ] **M1 Refresh the baselines.** Store
+  `benchmarks/rtx3060-linux-{eco,balanced,high}.json` from a fresh run on
+  615.78.08. Add the table above to `benchmarks/README.md` and keep the
+  v1.4.0 row for history. Today the stored Eco baseline fails the compare.
+  Record on an idle GPU: stop strata, llama-server and games first, and note
+  the driver (B5). Mark the stored v1.4.0 row as not reproducible.
+- [ ] **M2 Fix the benchmark tooling.**
+  - `physics_bench` reports ms per frame at 600-900 fps, where 9 frames in
+    10 run no tick. Report ms per tick: GPU Physics pass time divided by the
+    ticks run, plus CPU fixed time divided by the ticks run.
+  - The stored baseline can never be compared. The example always sets
+    `screen_size` to [320,180]. The old JSON has no such field and reads as
+    [0,0]. `regressions()` compares that field even with 0 screens, so every
+    compare fails with "does not match baseline".
+  - Times are compared only when the driver string matches exactly, so any
+    driver update hides timing drift. Keep the rule, but print the drift as
+    a warning.
+  - `render_bench` prints "Selected headless Vulkan device: ..." to stdout
+    before the JSON, so `> report.json` is invalid. Send that line to stderr.
+  - The windowed bench line counts extraction twice: `record_bench_work`
+    adds the update wall time, which already includes `render_extract`.
+    The line then claims "bound: cpu" with only 0.27 ms of GPU.
+  - Add the CPU phase split (fixed, update, post_update, extract, prepare,
+    record) to `RenderBenchmarkReport`.
+  - `gpu_memory_bytes` reads 1 GiB on every run: it measures allocator
+    blocks, not use. Report the bytes actually allocated.
+  - Print the slow-motion warning when the fixed tick hits the 8-step cap.
+    It did not print at 100K.
+  - Fix the stale `benchmarks/README.md`: it says 24 lights exceed Eco's
+    budget (the budget is now 256) and lists 21 draws (Eco now makes 13).
+  - Recook `testGame/build/main.rscene.bin`, or make physics_bench stop
+    loading testGame. Every run warns that the cooked file came from another
+    engine build.
+  - **N10** Per-dispatch physics timestamps on the `RUSTING_PERF` line, plus
+    the contact counters. Raise `PART_MARKS` (`scene_renderer.rs:315`) from
+    64 and mark each physics dispatch (`:4426-4571`). The round-2 patch is
+    in the scratchpad `perf/nsys/src-patch`. Verify: a gpu-test that the
+    parts sum to the Physics pass.
+  - **T5** Add `untimed_ms` (frame minus measured phases) and timestamps
+    around the fence wait and the High-only passes. High `--no-bodies` has
+    about 6 ms per frame that no phase covers (`benchmark.rs:328-400`).
+  - **T6** `cpu_time` leaves out `render_screens` and the bear update, and
+    the counters leave out screen draws (`benchmark.rs:366-372`). Add
+    `screens_cpu_ms`, `bear_update_ms`, and screen draws and triangles.
+  - **T11** Record GPU busy state before and after the run
+    (`/sys/class/drm/*/device/gpu_busy_percent` or `nvidia-smi`). Report the
+    minimum and median of N repeats, and warn when the spread is over 20%.
+  - **T1 (counters part)** Split `upload_bytes` by category: instances,
+    clusters, uniforms, other. A unit test checks that they sum to the
+    total.
+  - render_bench enables `ext_debug_utils` in release whenever the driver
+    has it (`rendering/mod.rs:228-243`). Turn it on only with the
+    `validation` feature, so the bench measures what games run.
+- [ ] **M3 Add stress modes, then baseline them.** The current bench has
+  2-3 meshes, 5 untextured materials, about 1K instances (almost all GPU
+  bodies), 24 lights and one shadow. It cannot show per-draw cost, texture
+  bandwidth, extraction at scale or light scaling. Add:
+  - **City:** 10K static objects from 1-2K meshes, 200 materials over 64
+    1K textures, LOD groups, and a street-level camera with heavy
+    occlusion. Optionally a 100K-instance mode with 50 meshes.
+  - **Night street:** 200-500 point and spot lights, 8 shadowed point lights
+    and 4 shadowed spots.
+  - **Effects:** 50K GPU particles in 20 blended emitters, 2K transparent
+    instances, 300 skinned characters.
+  - The smaller modes below:
+  - render_bench `--bears 50000 --bear-updates 50` (the flags exist):
+    exercises instance upload, extract and culling.
+  - render_bench on High with a `LightProbeGrid`: covers R1.
+  - render_bench with 256 point lights: covers clustering.
+  - render_bench with 50K particles, plus a heightfield with blockers:
+    covers S3.
+  - `physics_suite` stored as a JSON baseline with the same regression rules
+    as render_bench.
+  - An editor timing test on a generated 10K-entity scene. It records load,
+    save, one inspector edit plus undo, the idle frame time
+    (`CpuFrameTimings.editor`), and history bytes after 100 edits.
+  - A load test: 50 textures and 200 instances of one prefab, timed with
+    `FIRST_FRAME_MARKER`.
+- [x] **M4 Bisect the GPU physics floor.** Done in round 2 (bisect of 8
+  history points plus 3 experiments, render_bench Eco, medians of 5).
+  - `5d9f7b4` (v1.4.0) made `sim_recip`, `sim_rsqrt` and `sim_sqrt`
+    correctly rounded: 0.92 ms with native math against 5.54 ms. This is
+    needed for `DeterminismMode::CrossPlatform`.
+  - `8aa76fc` (v2.0.2) added `CONTACT_ROUNDS = 4`: 5.7 to 23 ms. This is
+    needed: in the deep ball pit, rest went from 646 to 3,045 balls and
+    escapes from 17 to 0.
+  - `fb4f83d` (oversized pass) is the fix: 23 to 1.6 ms. HEAD is 1.95 ms,
+    flat within noise.
+  - The `fill_buffer` calls and dispatch gaps cost almost nothing.
+  - Follow-up items: B1, B2, B3, B4, G1, N9.
+- [x] **M5 Explain the 100K CPU cost.** Done in round 2 (Nsight).
+  - The spawn is the O(n²) name check (N1).
+  - The fixed tick is N2 + N3 + N4, not the state hash, which is off in the
+    game runner.
+  - Extraction is R13, N5 and N6.
+
+## Phase 1: quick wins (small effort, large gain)
+
+### GPU physics (lane: physics; shader files plus the physics block of `scene_renderer.rs`)
+
+- [ ] **G4a Static bodies cause no oversized pass.** When appending
+  `big_bodies`, skip Fixed bodies (inverse mass 0)
+  (`physics_contacts.comp:86`) and keep the "touched" semantics. In the bench
+  every body tests the 80 m ground, so every thread takes the fallback path
+  in all 4 rounds. Verify: Physics pass time; determinism gpu-tests.
+- [ ] **G1 Physics counters off PCIe.**
+  - The problem: `event_header`, `tick_hashes` and `events` live in the
+    host-random `transient` arena (`scene_renderer.rs:2206`, `:4126-4214`).
+    Physics then does more than 6000 atomics a tick on single addresses over
+    PCIe (`physics_contacts.comp:84,95,272,308-309`,
+    `physics_hash.comp:58-59`, `physics_abi.glsl:89`).
+  - Fix part 1: reduce the counters per workgroup with `subgroupAdd` or
+    shared memory, then do one atomic per group.
+  - Fix part 2: keep the buffers device-local, plus one copy to a readback
+    buffer.
+  - Integer sums are order-free, so this is deterministic.
+  - Round 2 measured it (N9): removing only the two `atomicAdd` at
+    `physics_contacts.comp:308-309` cut the GPU frame at 100K from 255 to
+    175.5 ms (-31%). Every body runs them, because the fixed oversized
+    bodies put every body in the fallback list.
+  - Also drop the `cell_of` reload in `touch_in_cell` (`:180-183`). It
+    exists only for the hash-collision counter. Put the debug counters
+    behind a define.
+- [ ] **B1 Compute loop-invariant `sim_math` once per thread.** Same
+  functions on the same inputs give the same bits, so CrossPlatform
+  determinism holds.
+  - The problem: in `physics_contacts.comp`, each candidate recomputes
+    `sim_recip(pc.grid_cell_size)` in `cell_of` (l.54), `bounding_radius` of
+    both bodies (`physics_shapes.glsl:29`; a `sim_sqrt` for boxes),
+    `inverse_mass(other)` and `sim_normalize(gravity)`.
+  - Fix: compute the inverse cell size, own radius and gravity direction
+    once per invocation. Have the grid pass store each body's radius and
+    inverse mass next to the snapshot.
+  - Expected: 0.2-0.4 ms at 4 rounds in Eco.
+  - Verify: `shader_sim_math_matches_the_rust_reference_bit_for_bit`,
+    `benchmark_scenes_run_on_the_gpu_and_repeat_exactly` and
+    `gpu_bodies_collide_with_each_other_through_grid_and_fallback` give
+    byte-identical poses.
+- [ ] **B4 Bigger contact hash table.** `PhysicsContactGrid::hash_cells`
+  (`scene_renderer.rs:1361`) is `capacity * 2`, and Eco sees 71.5K
+  collision candidates a frame. Try `capacity * 8`, still capped by the
+  budget. Grid size does not change results (roadmap 5020), so poses must
+  stay identical, and `physics_grid_hash_collisions` must drop.
+- [ ] **G3 Workgroup size 64** for the grid, contact, physics and hash
+  passes. 1000 bodies currently fill 4 of 28 SMs. Keep 256 for
+  OVERSIZED_PASS, which reduces in shared memory.
+- [ ] **G5 Drop `visited[27]`** in `physics_contacts.comp:290-300`. It is a
+  dynamically indexed array, so it spills to local memory, and its scan is
+  O(27²). When walking cell c, skip entries whose own cell hash is not c.
+  The same item covers `bool stack[64]` in `physics.comp:195`: replace it
+  with a bitmask.
+
+### Render (lane: render)
+
+- [ ] **R1a High-quality probe relight only on change.**
+  - The problem: `relight_light_probes` runs every High frame
+    (`scene_renderer.rs:2938`). It clones the whole `RenderWorld` (`:6929`),
+    renders 12 cube faces with a `wait(None)` after each, then calls
+    `submit_and_wait` (`:6989-7001`). That is 13 CPU-GPU stalls a frame.
+  - Fix: key the relight on (lights_revision, renderables_revision,
+    sky/ambient). Stop when every probe is fresh.
+  - Test: a static scene relights 0 probes after the first sweep.
+- [ ] **R2a/b Shadows skip non-casters and whole batches.**
+  - The problem: the `keep` closure (`:4760`) ignores the cast bit, so
+    non-casters still run the shadow vertex shader. Also, every instance is
+    frustum-tested once per cascade.
+  - Fix: return `None` when the cast bit is clear. Test the batch AABB per
+    cascade before testing instances.
+- [ ] **R8/G2/G11 Per-frame GPU-read data into BAR memory.**
+  - The problem: the `transient` arena is `PREFER_HOST |
+    HOST_RANDOM_ACCESS` (`:2199-2210`). It holds data the GPU reads:
+    - `shadow_upload` and the light clusters, read per pixel by
+      `scene.frag:49,86`
+    - decals and probes
+    - sprite, particle and debug vertices
+    - skinning and cloth inputs
+    - occlusion parameters
+  - Fix part 1: give that arena `PREFER_DEVICE | HOST_SEQUENTIAL_WRITE`,
+    like `instance_allocator` (`:2154`). Keep a small host-random arena only
+    for readbacks.
+  - Fix part 2: declare `Shadow` as a `uniform` block.
+- [ ] **R4 Material group computed once per material**, not inside the sort
+  comparator. `material_group` hashes the shader string per compare
+  (`:8798`, `:8822-8843`).
+- [ ] **R5 Hash bits, not Debug strings.** `render_world.rs:1198` uses
+  `format!("{bounds:?}{foliage:?}")` per entity on every rebuild.
+- [ ] **R6 Cheap `lightmap_key`.** `:9913` hashes every renderable and
+  `format!`s all lights every frame. Key it on the existing revisions.
+- [ ] **R7 Foliage flag per batch.** `foliage_materials()` builds a HashSet
+  every frame only to label timings (`:4871`, `render_world.rs:303`).
+- [ ] **R9 Gate `prepare_materials` on revisions, and build decals once.**
+  It runs every frame (`:7120`), and `frame_decals` is called twice
+  (`:3103`, `:3475`).
+- [ ] **R14 No per-frame allocations in the "unchanged" check.**
+  `lod_signature` allocates 2-3 times a frame (`:7488-7535`), and so do the
+  wave and lean-field compares (`:3150-3213`).
+- [ ] **N6 `render_screens` returns at once with zero screens.**
+  `scene_renderer.rs:2713-2740` clones and drops `PreparedGpuPhysics` and
+  submits an empty future every frame: 2.1 ms a frame at 100K, 3.8% of Eco
+  CPU, and one extra `vkQueueSubmit` a frame. Return when
+  `render_world.screens` and `screen_feeds` are both empty. R12 still
+  matters when screens exist. Verify: the submit count equals the frame
+  count; screen-feed tests.
+- [ ] **X3 Shader pipelines keyed by hash, not source text.**
+  `surface_pipelines` (`:10915-10960`, called every frame at `:4835`),
+  `particle_pipelines` (`:10969`) and `condition_pipelines` (`:11555`) run
+  `retain` with a full string compare, then clone and SipHash the whole GLSL
+  source per material per frame. `render_world.rs:698-711` also clones
+  `GpuConditionShaders` every frame. Key by the material's u64 shader hash
+  (compare the source on a hit), and run `retain` only on a material
+  revision change. Pairs with R4.
+- [ ] **X10 `lod_groups()` once per frame.** It builds a HashMap twice
+  (`:8782`, called at `:7033` and `:7582`).
+- [ ] **X15 Cache the upscale framebuffer.** `:6074` calls
+  `Framebuffer::new` and `:6083` builds a descriptor set every frame. Cache
+  both per swapchain image and rebuild on resize.
+
+### CPU simulation (lane: physics)
+
+- [ ] **S1 State hash off where nobody reads it.**
+  - The problem: `state_hashing: true` is the default (`runtime/mod.rs:289`),
+    and editor play leaves it on (`bin/editor.rs:354`).
+    `state_hash::entity_places` runs 3 times a tick (`state_hash.rs:115`,
+    `:128`, `:194`). The code's own doc says this costs hundreds of ms a tick
+    at 1M bodies.
+  - Fix part 1: turn hashing off in editor play and in non-replay scenarios.
+  - Fix part 2: compute places once. Replace the `BTreeMap` with a sorted
+    `Vec`.
+  - Hashes must stay bit-identical.
+- [ ] **S2 `refreeze_debris` stops cloning the heightfield.**
+  `fracture.rs:1441` clones it every tick before checking for debris. Return
+  early when there is none, borrow the field, and test bounds before
+  `world_points`.
+- [ ] **S3 Particle `ground_height` columns computed once**, in
+  `Blockers::new` (`particles.rs:774`). Today `particles.rs:809` scans every
+  row for every particle.
+- [ ] **S8 Sleepers cost nothing per substep.**
+  - Skip sleeping bodies in `write_back`.
+  - Read `Sleeping` and `gravity_scale` inside the gather query
+    (`cpu_physics.rs:1868`, `:1886`).
+  - Index wake-ups through broadphase pairs (`:2126`, today O(changed ×
+    sleepers)).
+- [ ] **S12 GJK and EPA without heap.** Use `[Vector3; 4]` plus a length for
+  the simplex (`cpu_physics.rs:3855`, `:3927`), and reuse the EPA polytope.
+- [ ] **S14 Emitters in parallel.** Each emitter owns its seeded stream, so
+  this stays deterministic (`particles.rs:883`). Take `command` only when it
+  is non-empty, so `ParticleEmitter` is not marked changed every tick.
+- [ ] **N3 `stream_gpu_bodies` with no budget does nothing.**
+  - The problem: `hybrid_physics.rs:1097-1168` ranks, sorts and `get_mut`s
+    every GPU body every tick, also when `keep == usize::MAX`. That is
+    10.8 ms a frame at 100K.
+  - Fix: with no budget, remove `StreamedOut` through a
+    `With<StreamedOut>` query and return. With a budget, use
+    `select_nth_unstable_by` with the same comparator (slot as tie-break),
+    and write only bodies whose resident flag changes (U2).
+  - Verify: the streaming tests in `runtime/tests.rs`; a test that the
+    resident set equals the old sort on random inputs with ties.
+- [ ] **N2 `step_soft_bodies` returns early with nothing to step.**
+  `soft_body.rs:1220-1272` builds and sorts a collider for every unparented
+  entity before it checks for volumes, cloths or fluids: 9.0 ms a frame at
+  100K, 1.6% of Eco. Return when all three are empty (U1). Verify: the
+  soft-body tests; `CPU fixed` on the perf line.
+- [ ] **N7 `update_skins` visits only skinned or morphed meshes.**
+  `skinning.rs:296-305` costs 1.25 ms a frame at 100K with no skins. Query
+  `Or<(With<Skin>, With<Morph>)>`, and return when neither exists.
+- [ ] **U4 No reverb probe without reverb zones, and a cheap
+  `overlap_sphere`.** `audio.rs:1013` calls
+  `physics.overlap_sphere(at, 0.01, u32::MAX)` every frame while a listener
+  exists. `overlap_sphere` (`cpu_physics.rs:1463`) runs GJK against every
+  body with no bounds test. Skip the probe when no `ReverbZone` exists, and
+  filter by bounding sphere or AABB before `collide()`, in place so the
+  result order is kept. Simulation code also calls `overlap_sphere`.
+- [ ] **U5 State-machine `touching` from a per-tick contact index.**
+  `game_feel.rs:851-864` scans every contact for each `touching` edge.
+  Build an entity-to-partners index once per tick, only when some edge uses
+  `touching`. Edge order stays the same.
+- [ ] **X13 Run conditions on feature systems.** No system uses `run_if`.
+  Ropes, fractures, soft bodies, fluid, tile maps, platformer, environment
+  maps and hybrid proxies run every tick in scenes without them. Add
+  `.run_if(any_with_component::<T>)`, but not to spawn systems that must
+  see the first component. FixedUpdate order stays the same. Includes the
+  early-outs in `collect_pickups` (`game_feel.rs:2309`) and
+  `allocate_auto_simulation` (`hybrid_physics.rs:1384`).
+- [ ] **X11 `bind_input_actions` only on change.** `actions.rs:85-123` is
+  exclusive and clones and sorts every binding string every frame. Gate it
+  on a bindings revision.
+- [ ] **X6 Single-threaded executor for PostUpdate and RenderExtract.**
+  Both hold only exclusive systems (`runtime/mod.rs:272-284`), so the
+  multithreaded executor adds wake-ups for no parallelism. The Bevy
+  executor costs about 17% of Eco main-thread samples.
+
+### Load and editor (lane: tools for load and save, editor for UI)
+
+- [ ] **L1 O(N) folder-scene save.** `scene_file.rs:2430` scans every id
+  and allocates a `PathBuf` per compare, which is O(N²). Use a
+  `HashSet<Uuid>`.
+- [ ] **L2 Material dedup by hash map.** `scene_file.rs:3351` scans the
+  material pool for every renderer, on every load and every Undo.
+- [ ] **L3 Big lists collapsed in the inspector.**
+  `editor/inspector/reflected.rs:139-160` and `:631` draw every element,
+  expanded. `Heightfield.heights` at 257² is about 66K widgets a frame. For
+  more than 32 items: collapse by default, show "N items", and use
+  `show_rows`.
+- [ ] **L5a Single-entity capture is O(1).** `scene_entity_lenient` scans
+  the world (`scene_file.rs:2075`) once per scenario check per tick
+  (`scenario.rs:3236`). Use `query.get(world, only)` instead.
+- [ ] **L6 Prefab sources read once per load.** `scene_instance.rs:496`
+  re-reads and re-parses the source file for every instance. Memoize per
+  call.
+- [ ] **L8 Particle-preview check by query.** `editor/mod.rs:87-97`
+  iterates every entity on every winit event batch.
+- [ ] **L9 One scene-object list per frame.** `reflected.rs:130` builds and
+  sorts every object per Entity field per frame. Build it once, or only
+  when the combo is open.
+- [ ] **L10 No hot-reload polling in shipped games.** `assets/mod.rs:3416`
+  stats every asset every 500 ms on the main thread. Turn it on only in
+  editor and dev runs.
+- [ ] **N1 Spawning by name is O(1).** 98% of the 13-17 s first frame at
+  100K is `find_named_entity` (`project_runner.rs:4127-4153`) from
+  `spawn_renderable` (`:1060`). A new name misses `SceneNameIndex` and falls
+  back to scanning every `Name`. Keep the index exact with `Name` component
+  hooks (`on_insert`, `on_replace`, `on_remove`) and drop the scan. Verify:
+  a test that a duplicate name after a `world()` spawn or a rename is still
+  caught; first frame at 100K under 0.5 s.
+- [ ] **T7 `rusting validate` as fast as `lint`.** It is 4x slower (2.15 s
+  against 0.50 s at 50K). `dropped_field_diagnostics` (`cli.rs:1533`) parses
+  the file again, and `scene_patch.rs` `dropped_fields` clones the whole
+  document, then clones twice and runs `format!` for every entity key. Parse
+  once, remove `entities` before cloning, compare by reference, and format
+  only reported paths.
+- [ ] **X4 Asset loads on their own pool.** `assets/mod.rs:603` runs
+  blocking file reads and decodes through `rayon::spawn` on the global pool,
+  which the physics narrowphase and islands also use
+  (`cpu_physics.rs:2789`, `:3124`). Use a 2-4 thread
+  `rayon::ThreadPoolBuilder` pool. Verify: p99 fixed tick while streaming
+  50 textures.
+- [ ] **U10 Clip decode off the main thread, and a lock-free meter.**
+  `audio_output.rs:512-545` decodes the whole clip on first play, which
+  hitches 10-100 ms for long clips. Streaming plays also stat the file on
+  every play. The `Meter` effect (`:116-135`) locks a Mutex in the audio
+  callback that the main thread also locks. Decode at scene load or on a
+  worker, cache the stream-or-static choice per path, and store peak and RMS
+  as `AtomicU32` bits.
+- [ ] **U6 Follow targets resolved once.** HUD follow (`game_feel.rs`,
+  about `:2740`) and `follow_cameras_2d` (`two_d.rs:963-990`) find the
+  target by a linear name scan every frame. Cache the Entity, and re-resolve
+  only when it is gone or renamed. Keep the first-match rule for duplicate
+  names.
+- [ ] **U9 Scenario invariants resolve entities once.** `scenario.rs:2333-2366`
+  runs `find_entity` (an O(N) scan) and `reflected()` twice per invariant
+  per tick, and `has_gpu_bodies` (`:1962`) scans every body every tick.
+  Resolve once, reflect once per entity per tick, and keep an index of the
+  next step. Extends L5a.
+
+### Build and dev loop (lane: tools)
+
+- [ ] **X1 Optimized dependencies in dev and test builds.** Cargo.toml has
+  no `[profile.dev.package."*"]`, so vulkano, bevy_ecs, nalgebra, egui and
+  image run at opt-level 0 in debug runs and tests. The engine's own warning
+  already tells games to set it. Add `[profile.dev.package."*"] opt-level = 3`
+  and consider `[profile.dev] opt-level = 1`. This is a build-setting
+  change, so the owner decides. Verify: `cargo test --workspace` wall time
+  and a debug editor frame.
+- [ ] **T13 Split the 191 s test.** `regression_scenes_repeat_their_recorded_results`
+  (`runtime/physics_suite.rs:977`) runs 8 scenes twice each, one after
+  another, and takes 191 s of the 209 s library suite. Make one test per
+  scene so libtest runs them in parallel. The recorded values stay the same.
+- [ ] **T9 Shared engine build across projects.** A new project's first run
+  compiles the engine in 131 s (902 s CPU), and each project's target is
+  2-3 GB. Use a shared target dir per engine version (for example
+  `~/.cache/rusting/target-<version>`, overridable with
+  `CARGO_TARGET_DIR`). Also find why a scene-only edit rebuilds the game in
+  7.1 s; it may be `include_bytes!`. Verify: a second new project's first
+  run under 15 s; a scene edit leaves every crate Fresh.
+- [ ] **T8 Skip the cook when nothing changed.** A warm `run --ticks 1` at
+  10K entities takes 852 ms, while the game reaches its first frame in
+  about 110 ms. The rest is the cook (461 ms), the cargo no-op (120 ms) and
+  writing the 20 MB `build/final.rscene`. Skip the cook on unchanged scene
+  and asset hashes, write `final.rscene` only on request, and skip cargo
+  when the binary is newer than the sources.
+
+## Phase 2: structural (medium effort)
+
+### Render
+
+- [ ] **R3 Upload only moved instances.** Correction: the 43 MB in the Eco
+  bench is not instance data (see T1). R3 is the cost measured in T2: with
+  50K bears, 1, 50 or 5,000 moved instances all upload 12.3 MB a frame
+  (240 B per instance, `RenderInstanceUpload` at `:489`), and 100K bears
+  upload 24.3 MB a frame.
+  - The problem: one moved object re-uploads all of `packed` (`:7537-7550`).
+    `move_instances` then sets `visibility = None`, which forces a full
+    recull (`:1201-1232`), and rebuilds the descriptor set (`:3215-3283`).
+  - Fix part 1: pass the moved render indices from `renderables_changed`.
+  - Fix part 2: keep one persistent instance buffer per frame context, and
+    patch dirty ranges across `FRAMES_IN_FLIGHT`.
+  - Fix part 3: recull only the moved bounds.
+  - Gate: upload bytes proportional to moved count. `--bears 50000
+    --bear-updates 50` uploads about 72 KB + 50 × 240 B a frame.
+- [ ] **T1 Light clusters without a full upload every frame.**
+  - The problem: since `5790146`, `build_light_clusters` (`:1489`) rebuilds
+    the 16×9×24 cluster list on the CPU every frame and uploads it, about
+    67-71 KB a frame (`CLUSTER_GRID` `:1475`, counter `:3798`). The bench
+    camera moves every frame, so R10's cache does not help it.
+  - Fix, cheap part (B6): pack offset and count into one u32 and store light
+    indices as u16 (the cap is 1,024 lights).
+  - Fix, full part: build the clusters in a compute pass, or upload only
+    the rows that changed.
+  - Verify: the cluster unit test (about `:15025`) and golden images
+    unchanged; Eco `--no-bodies` upload below 10 KB a frame.
+- [ ] **T4 High shadow pass at 50K instances.** Four runs took 56.2, 60.4,
+  5.5 and 3.2 ms with identical counters (376 draws, 25.8M triangles); Eco
+  takes about 1 ms. First repeat on an idle GPU. Then cull casters per
+  cascade, cap small casters, and add a timestamp per cascade. Relates to
+  R2 and R15. Gate: High `--bears 50000` shadow p95 below 4 ms in three
+  idle runs.
+- [ ] **T3 One device allocator with smaller blocks.** About 9
+  `StandardMemoryAllocator::new_default` instances map 256 MiB blocks each,
+  so every windowed run uses about 1.2 GB RSS (524 MiB of
+  `/dev/nvidiactl` mappings, a 20 MiB heap). The same game headless uses
+  47 MiB. Sites: `gpu_cloth.rs:96`, `gpu_broad_phase.rs:76`,
+  `capture.rs:148`, `benchmark.rs:276`, `egui_painter.rs:654`,
+  `swapchain.rs:274`, `rendering/mod.rs:182` and `:542`,
+  `scene_renderer.rs:13974`. Share one `Arc` allocator per device with
+  16-32 MiB blocks (`GenericMemoryAllocatorCreateInfo`), and create the
+  subsystem allocators lazily. This matters on 2-4 GB iGPUs. Also fixes the
+  `gpu_memory_bytes` reading in M2.
+- [ ] **N11 Find the 251 ms startup allocation.** One `vkAllocateMemory`
+  call takes 251 ms in Eco (10 calls, 395 ms in all). Log the sizes once,
+  then split or defer the big block. Check whether a capacity-sized buffer
+  is cleared when it is allocated. Likely tied to T3.
+- [ ] **X8 Pack render instances in parallel.** In
+  `prepare_render_instances` (`:7655-7800`) each output slot is independent:
+  a normal-matrix inverse, 3 binary searches and HashMap lookups per
+  instance. Use `par_iter().map(pack).collect_into_vec`, which keeps index
+  order, above about 2K instances. Expected 4-8x on that loop at 100K.
+- [ ] **X7 Fewer descriptor sets per frame.** A set is built per sprite
+  batch (`:6283`), per particle emitter (`:6623`) and per skin job
+  (`:6756`), plus about 9 fixed sets every frame (`:3230`, `:3337`, `:3803`,
+  `:4153`, `:4224`, `:4281`, `:4321`, `:5722`, `:6083`; `post_effects.rs`,
+  `sky.rs`, `gpu_broad_phase.rs`, `gpu_cloth.rs`). Put each kind's jobs in
+  one buffer with dynamic offsets, and cache the fixed sets per frame
+  context until a bound resource changes.
+- [ ] **T12 Static entities cost nothing per frame.** A windowed 50K
+  static scene with nothing on screen spends 5.47 ms of CPU a frame
+  (update 4.6, extract 2.2), and the headless tick goes from 2.0 ms at 10K
+  to 12.0 ms at 50K. Skip unchanged entities in update and extraction, and
+  cache static extracted instances. Builds on R11, R13, S4 and N5. Gate:
+  extract under 0.5 ms and update under 1 ms at 50K.
+- [ ] **R1b Probe relight batched.** Record all faces into one command
+  buffer, and fence-poll the readback like the physics readback (`:8299`).
+- [ ] **B2 Skip contact rounds that push nothing.** Each round costs about
+  0.37 ms in Eco, and once a pile sleeps, rounds 2-4 move nothing. Each
+  round sets one "pushed" word with `atomicOr` when any correction is above
+  a small epsilon. The next round dispatches through `dispatch_indirect`
+  with 0 groups when the word is clear, like the oversized pass. Keep 4
+  rounds as the limit. The flag does not depend on order. Expected: up to
+  1.1 ms per tick at rest. Verify: the ball pit (3,045 at rest, 0 escaped),
+  `a_100k_pile_lands_on_the_gpu_without_sinking`, the repeat-exactly tests.
+- [ ] **B3 Native math outside CrossPlatform.** Add a `SIM_NATIVE`
+  specialization constant that switches `sim_recip`, `sim_rsqrt` and
+  `sim_sqrt` to `1.0/x`, `inversesqrt` and `sqrt`, as the `ponytail:` note
+  in `sim_math.glsl` proposes. Set it unless the project is CrossPlatform;
+  one device and driver still repeat bit for bit. The pipeline cache key
+  must include the mode. Measured: 1.56-1.83 to 1.17-1.19 ms. Verify: the
+  bit-for-bit reference test only in CrossPlatform, plus a gpu-test that
+  runs Local twice and gets the same bits.
+- [ ] **G4b Shorter physics chain.** Clear the next round's counters at the
+  end of the contact pass instead of 12 `fill_buffer` calls a tick. Run
+  `physics_hash` only when hashes are read, or fold it into `physics.comp`.
+  Keep `CONTACT_ROUNDS` unless M4 says otherwise.
+- [ ] **G6 High-quality GPU cost.**
+  - The cost: High uses 4x MSAA on RGBA16F with D32 (`:12229-12253`,
+    `:9773`) and a 4096×4 cascade shadow map.
+  - Options:
+    - Default High to 2x MSAA.
+    - Use a B10G11R11 HDR target, after checking that `tonemap.frag:279`
+      does not need alpha.
+    - Use 2048 cascades.
+  - This is a visual trade, so update the golden images deliberately.
+- [ ] **G7 Less overdraw.** Sort front to back inside opaque batches, or
+  draw large objects last. Or turn on the existing depth prepass above an
+  instance threshold and shade with depth test EQUAL.
+- [ ] **G9 Sway loop only for swaying materials.** The vertex shader loops
+  over every force field per vertex (`:12462-12640`).
+- [ ] **G12 Cheaper timestamps, and skip the shadow pass with no casters.**
+  `PassRecorder` uses `AllCommands`, which drains the pipe at every mark.
+- [ ] **R10 Cache light clusters** on (clip bits, lights_revision, depth
+  range), and reuse the Vecs (`build_light_clusters`, `:1489`).
+- [ ] **R11 Change-filtered `renderables_changed`.**
+  - The problem: it scans every renderable's ticks every frame
+    (`render_world.rs:1076`).
+  - Fix: use cached `QueryState`s with `Or<(Changed<..>)>`, and
+    `RemovedComponents` for despawns.
+- [ ] **R12 `PreparedGpuPhysics` shared by `Arc`** across screens
+  (`:2817`).
+- [ ] **R13 Cached extraction QueryStates.** `extract_render_world` creates
+  about 35 per frame (`render_world.rs:384-977`). Clone strings and decals
+  only on change.
+
+### CPU simulation
+
+- [ ] **S4 Transform propagation from the moved set.**
+  - The problem: `hierarchy.rs:247-260` walks every entity's parent chain
+    when anything moves.
+  - Fix: start from the moved entities and BFS down `Children`. Keep the
+    (depth, entity) order.
+  - This is in rusting-core, so it needs a core release.
+- [ ] **S5a Gather bodies once per fixed step.**
+  - The problem: every substep runs `gather_bodies` (14-component query,
+    sort, `merge_compounds`, HashSets) and then a full `write_back`
+    (`cpu_physics.rs:1783`, `:3549`).
+  - Fix: keep `Vec<Body>` across substeps and write back once.
+  - The Euler round-trip between substeps goes away, which changes bits
+    once. Re-record the regression hashes deliberately, in their own commit.
+- [ ] **S6 CCD candidates from the broadphase.** The sweep tests every fast
+  body against every body (`:3410-3426`), and `grown()` clones a Body for
+  each candidate.
+- [ ] **S7 Incremental broadphase.**
+  - Keep `order` across steps and re-sort it with an insertion sort.
+  - Skip inert-inert pairs inside the sweep.
+  - Reuse the buffers (`:2671-2715`).
+- [ ] **S9 Animation targets cached.**
+  - The problem: `find_target` splits a string path twice per track per tick
+    (`animation.rs:1091`, `:1122`, `:1154`), and three places do O(tracks²)
+    linear finds.
+  - Fix part 1: cache the target Entity per track, and index the pose by
+    track.
+  - Fix part 2: check `is_sorted` at load. Cache the additive base pose.
+- [ ] **S10 Fluid on a flat grid and in parallel.** Use a counting-sort grid
+  with CSR neighbor lists in reused buffers (`fluid.rs:140`, `:318`, `:734`).
+  Run the Jacobi passes with `par_iter_mut`, keeping neighbor lists sorted.
+- [ ] **S11 Warm start and manifolds without per-pair Vecs**
+  (`cpu_physics.rs:1243`, `:3005`, `:3209`, `:2843`).
+- [ ] **S13 Compound parts by reference, one pass for contact and manifold**
+  (`cpu_physics.rs:1114`, `:3585`, `:3211`).
+- [ ] **S15 Cached QueryStates in the exclusive FixedUpdate systems.**
+  `manage_debris` should query `&Debris`, not `&mut` (`fracture.rs:538`).
+- [ ] **N4 No CPU mirror of GPU bodies that nothing on the CPU touches.**
+  `gather_bodies` (`cpu_physics.rs:2221-2265`, from `step_cpu_physics`
+  `:1752`) copies every GPU body into the CPU world: 4.2 ms a frame at 100K
+  with zero CPU bodies. Skip the CPU step when there is no CPU dynamic or
+  kinematic body and no controller. Later, mirror only bodies inside the
+  CPU bodies' bounds. Check the raycast and query users of `PhysicsWorld`
+  first. Determinism hashes stay the same.
+- [ ] **N5 GPU body signature from change ticks.**
+  `simple_gpu_physics_signature` (`hybrid_physics.rs:1641-1720`, from
+  `render_world.rs:715`) hashes about 25 fields of every GPU body every
+  frame: 3-4.7 ms at 100K, 3.3% of Eco. Bump a revision from `Changed` and
+  `Added` filters on the same components, removals and the body count
+  (U3). Verify: the signature tests at `runtime/tests.rs:503-507`, plus a
+  test that editing each formerly hashed field bumps the revision.
+- [ ] **X2 Fast hashers on hot maps, with no new dependency.** All 242
+  HashMap and HashSet uses take SipHash. About 30 are on per-frame or
+  per-substep paths:
+  - `cpu_physics.rs:1761`, `:1785`, `:1814`, `:1991`, `:2134`, `:2590`,
+    `:2600`, `:3105`, `:3126`, and the persistent maps at `:1230`, `:1243`,
+    `:1245`
+  - rusting-core `hierarchy.rs:189-205`, `:244`
+  - `render_world.rs:289`
+  - `scene_renderer.rs:7493`, `:7643`, `:7660`, `:7755`, `:7816`, `:7823`,
+    `:7857`, `:1951-1958`, `:1251`, `:8385-8387`, `:3965`
+  - `hybrid_physics.rs:73`, `fluid_surface.rs:180`
+
+  Use `bevy_ecs::entity::{EntityHashMap, EntityHashSet}` for Entity keys.
+  Pack entity pairs into a u64. Replace dense integer keys (`island_of`,
+  `slots`, `sways`, `parts`) with `Vec`s. A fixed hasher also removes
+  RandomState iteration order. Check that nothing relies on iteration order.
+- [ ] **X9 Cached QueryStates outside extraction and FixedUpdate.**
+  224 `world.query` sites rebuild their state on each call; R13 and S15
+  cover only some. Per-frame sites include rusting-core `hierarchy.rs` (3),
+  `skinning.rs:100`, `:147`, `:301`, `audio.rs:546`, `:949`,
+  `soft_body.rs:1927`, `:2139`, `:2250-2256`, `hybrid_physics.rs:842`,
+  `:1396`, `:1476`, `:1649`, `:1733`, `terrain.rs:278-291`, `actions.rs:95`,
+  and some of 22 sites in `project_runner.rs`. Copy the cached pattern of
+  `scene_tree.rs:149` and `particles.rs:973`.
+- [ ] **X12 Animation parameters by index.** `animation.rs:423` stores
+  `BTreeMap<String, f32>`, read per transition per tick (`:347`). Resolve
+  names to indices into a `Vec<f32>` at load. Serde stays name-based.
+- [ ] **X14 Flat heightfield storage.** `Vec<Vec<f32>>` heights and
+  `Vec<Vec<u8>>` cells (`cpu_physics.rs:107`, `:113`; `terrain.rs:31`,
+  `:33`, `:84`, `:146`; `reflect/builtin.rs:859`, `:861`) double every
+  sample lookup. Store one flat `Vec` with a width, and keep the scene
+  format through `#[serde(with)]`.
+- [ ] **T10 Fluid coupling cost.** buoyancy_sort takes 46.8 ms a step and
+  jelly_raft 40.4 ms, 4x any other suite scene. Profile with nsys. Reuse
+  the spatial hash across substeps, and couple the fluid only to bodies
+  whose AABB overlaps the pool. Extends S10. Gate: buoyancy_sort under
+  10 ms with its recorded error unchanged.
+- [ ] **U11 Soft-body skins once per frame.** `sync_soft_skins`
+  (`soft_body.rs:977-1118`) hashes every particle and re-sorts 4T faces on
+  every fixed tick, including catch-up ticks. Cache the surface indices per
+  tear revision, update only positions and normals, and run it in
+  PostUpdate, because skins are visual.
+- [ ] **U15 Soft-body obstacles rejected by AABB.** `solve_holds`
+  (`soft_body.rs:621-636`) tests every particle against every obstacle,
+  fluid grains included, in each substep. Reject an obstacle per body with
+  a conservative AABB test. The solve order stays the same, and the state
+  hash must match over 300 ticks.
+- [ ] **U12 Tile map edits touch only changed tiles.** `two_d.rs:470-570`
+  despawns and respawns every tile and collider on any change. `kind_at`
+  uses `chars().nth`, which is O(cols²) per row. The orphan scan runs every
+  frame, and flood fill calls `set_cell` per cell. Collect rows once, diff
+  the changed cells, parent tiles to the map, and fill on a char grid.
+  Keep row-major spawn order, because tile colliders feed physics.
+
+### Networking, scripting and scenarios
+
+- [ ] **U7 One snapshot encode per base sequence.** `net/replicate.rs:206-219`
+  diffs and encodes once per peer per tick. Memoize the bytes by the acked
+  base sequence. The bytes on the wire stay the same.
+- [ ] **U8 Capture only replicated components.** `net/replicate.rs:281-330`
+  serializes all about 90 registrations to strings per entity per tick
+  (`scene_file.rs:1689`), then parses back the wanted ones. Call
+  `serde_json::to_value` on the listed components only. Verify with a golden
+  test.
+- [ ] **U13 No blocking TCP writes on the game thread.** `net.rs:735-760`
+  runs `write_all` per peer while it holds the `peers` mutex, so one
+  stalled client stalls the host. Encode once and hand the frame to a
+  per-peer writer thread over a bounded channel.
+- [ ] **U14 Typed script field access.** `crates/rusting-script/src/lib.rs:430-478`
+  converts the whole component through `serde_json::Value` on every get and
+  set, and `run_scripts` (`:212`) clones every script path every frame. Add a
+  fast path for Transform position, rotation and scale, and borrow the
+  paths.
+
+### Load and editor
+
+- [ ] **L4 Heightfield serialized by reference, and decoded images cached**
+  by (path, mtime).
+  - The problem: serde `into` clones the heights every frame while the
+    entity is selected (`cpu_physics.rs:102`, `terrain.rs:48`). Each edit
+    and each undo decodes the PNG again.
+- [ ] **L5b Capture walks the archetype's components**, not all of about 90
+  registrations per entity (`scene_file.rs:2030-2165`). The output must stay
+  byte-identical.
+- [ ] **L7a Typed fast path for component restore.**
+  - Parse with `serde_json::from_str::<T>` when the type has no references
+    and no migrations.
+  - On error, fall back to the current Value, migrate and walk path
+    (`scene_file.rs:1915-1972`).
+- [ ] **L11 Parallel decode of scene assets.** Collect unique mesh and
+  texture paths and decode them with rayon. Insert them in path order, so
+  handle numbering stays deterministic (`scene_file.rs:3314-3365`).
+- [ ] **L12 Cached hierarchy tree.**
+  - The problem: `collect_entities` clones, lowercases and sorts every name
+    every frame (`editor/view.rs:123`, `editor/hierarchy.rs:45-160`).
+  - Fix: rebuild only on Name or Parent change, or when the entity count
+    changes.
+- [ ] **L13 Pipeline cache, SPIR-V cache and overlapped startup.**
+  - The problem:
+    - Every pipeline is created with `None` cache (`scene_renderer.rs:10800`,
+      about 35 sites).
+    - Surface shaders run `glslc` inside `render()` (`:4835`,
+      `:11613-11640`).
+    - Scene load finishes before Vulkan init starts (`project_runner.rs:5801`,
+      `bin/editor.rs:420`).
+  - Fix part 1: persist a `PipelineCache`, and cache `.spv` by GLSL hash.
+  - Fix part 2: pre-build surface pipelines while loading.
+  - Fix part 3: load the scene on a thread while the device is created.
+- [ ] **L14a Undo snapshots share unchanged entities.**
+  - The problem: up to 100 full `SceneDocument` copies, plus a full compare
+    per edit (`editor/mod.rs:992-1010`).
+  - Fix: store `Vec<Arc<SceneEntity>>` and reuse equal entities. Add a byte
+    budget.
+
+## Phase 3: big bets (large effort, after phases 1-2 land)
+
+- [ ] **G8 Uber-shader feature specialization.**
+  - Today `scene.frag` (768 lines) branches at runtime on terrain, water,
+    decals, probes, lightmap, cookies and fog.
+  - Add specialization constants per feature, and a pipeline cache keyed on
+    the flag bits.
+  - Expected: 10-25% of the Scene pass.
+- [ ] **R15 GPU-driven shadow culling.** Run the existing cull compute
+  against each cascade and draw with `draw_indexed_indirect`.
+- [ ] **S5b Persistent CPU bodies.** Keep bodies in `PhysicsWorld` across
+  steps, and refresh them from `Changed`, `Added` and removed components.
+- [ ] **L14b Undo by diff.** Respawn only the changed ids instead of
+  reloading the whole world.
+- [ ] **L15 Asset lifetime and memory.**
+  - Mark and sweep unreferenced assets after a scene change.
+  - Drop `TextureAsset.rgba8` after upload.
+  - Store cooked pixel and vertex data as raw bytes (format bump).
+- [ ] **L7b Components as `RawValue` in `SceneEntity`.** This is a format
+  change.
+- [ ] **N8 Less vulkano auto-sync work.** `AutoCommandBufferBuilder::build`
+  (`scene_renderer.rs:7009`) is 11.4% of Eco main-thread CPU, about
+  0.12 ms a frame. First cut commands and per-frame descriptor sets (X7).
+  Then consider prebuilt secondary buffers for the physics chain, or
+  `_unchecked` calls in the hot draw loop if recording passes 1 ms in the
+  M3 city scene (X16). Keep the checked path under `debug_assertions`.
+- [ ] **X18 Pipeline simulation and render.** Record frame N on a render
+  thread while frame N+1 simulates. No gain today, because the bench is
+  GPU-bound; it pays only at 100K bodies, where the CPU reaches 7-16 ms.
+
+## Owner decisions
+
+These need the owner's approval under AGENTS.md (new dependencies or build
+settings). Each has a no-code measurement first.
+
+- **X5 Global allocator.** libc malloc, free and memcpy are 18% of Eco
+  main-thread samples. Measure first with
+  `LD_PRELOAD=/usr/lib/libjemalloc.so.2` and
+  `LD_PRELOAD=/usr/lib/libtcmalloc_minimal.so` on physics_suite and
+  render_bench (both are installed). If either gains more than 5%, decide
+  on `mimalloc` or `tikv-jemallocator` as `#[global_allocator]` in the
+  binaries only.
+- **X2 follow-up.** `foldhash` is already in Cargo.lock as a transitive
+  dependency. Making it direct is optional, because `EntityHashMap` and
+  `Vec`s cover most hot maps.
+- **X17 `target-cpu=x86-64-v3`** for shipped builds: 0-10% on vectorizable
+  loops. It crashes on CPUs without AVX2, and cross-machine replay must be
+  re-checked.
+- **X1 dev-profile optimization** (see Build and dev loop).
+
+## Order and lanes
+
+1. **Phase 0 first.** M2 (with N10, T5, T6, T11) makes the benchmarks
+   trustworthy. M4 and M5 are done.
+2. **Biggest measured wins, take these first:**
+   - N1: 100K first frame from 13-17 s to under 0.5 s.
+   - N2, N3, N4, N6, N7: about 27 ms a frame at 100K, mostly early-outs.
+   - G1 (with N9): -31% GPU frame at 100K, measured.
+   - B1, B2, B3: Eco Physics pass from about 2 ms toward 0.5 ms.
+3. **physics lane:** N3, N2, N7, G1, B1, G4a, B4, G3, G5, then S1, S2, S3,
+   S8, S12, S14, U4, U5, X13, X11, X6, then B2, B3, N4, N5, X2 and the phase
+   2 S, U and X items. The GPU physics items touch the physics block of
+   `scene_renderer.rs`, so coordinate with render before taking them.
+4. **render lane:** N6, R1a, R2, R8/G2, X3, X10, X15, then R4-R7, R9, R14,
+   then R3, T1, T3, T4, X8, X7, T12, then the rest of phase 2.
+5. **tools lane:** M1-M3 with the M2 additions, N1, T7, T13, T9, T8, X4,
+   U10, U6, U9, L1, L2, L5a, L6, L10, then L4, L5b, L7a, L11, L13, N11, and
+   the networking and scripting items (U7, U8, U13, U14).
+6. **editor lane:** L3, L8, L9, then L12, L14a, U12.
+7. **Owner decisions:** X1, X5, X17, foldhash.
+
+After each phase: re-run every benchmark, update `benchmarks/README.md`,
+and add a CHANGELOG line with the before and after numbers.
+
+Already fine, so do not redo these:
+- frames in flight and fence-polled readbacks
+- cached pipelines, samplers and descriptor sets
+- revision-gated mesh, texture and light uploads
+- indirect GPU-cull draws
+- the parallel narrowphase and islands
+- sort-and-sweep broadphase
+- sleeping and warm starting
+- the editor sleeps when idle; hierarchy and asset rows use `show_rows`
+- GPU mip blits
+- release profile (fat LTO, one codegen unit, `panic = "abort"`); Vulkan
+  validation only in debug or behind its feature; no hot-path logging
+- the frame loop: catch-up capped at 8 steps, `WaitUntil` pacing with no
+  busy spin, present-mode choice, the headless server loop
+- editor picking against cached mesh AABBs; overlays; thumbnails decoded a
+  few per frame
+- `world_text` filtered on `Changed`, HUD text through egui's galley cache
+- navigation runs only on demand
+- memory: RSS is flat over 90 s runs at 10K and 100K bodies (no leak)
+
+## Loop log
+
