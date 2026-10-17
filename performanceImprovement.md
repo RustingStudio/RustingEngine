@@ -666,8 +666,15 @@ known issue noted in its test.
     `a_patch_on_a_folder_form_scene_rewrites_only_the_changed_entity` now
     also checks that a kept entity keeps its file.
     Full check passed (2731 tests).
-- [ ] **L2 Material dedup by hash map.** `scene_file.rs:3351` scans the
+- [x] **L2 Material dedup by hash map.** `scene_file.rs:3351` scans the
   material pool for every renderer, on every load and every Undo.
+  Done: `prepare_assets` indexes the material pool once per call by name
+  and base color (with -0.0 folded into 0.0), and each inline material
+  compares only the candidates in its bucket, in pool order, so the first
+  equal material is still the one reused. Bench (release, `prepare_assets`
+  on 10K renderers, median of 3): 10K distinct materials 202.4 ms to
+  2.0 ms; 100 distinct materials 2.9 ms to 1.5 ms. Test
+  `equal_inline_materials_share_one_handle`. Full check passed (2733 tests).
 - [ ] **L3 Big lists collapsed in the inspector.**
   `editor/inspector/reflected.rs:139-160` and `:631` draw every element,
   expanded. `Heightfield.heights` at 257² is about 66K widgets a frame. For
@@ -1671,3 +1678,4 @@ audited hot reload and audio, which no round had covered.
 - 16:00 U6 done (follow targets cached by name; camera follow at 50K names 0.024 to 0.0002 ms); 1 item since sweep 7; full check passed (2731 tests); next U9.
 - 16:55 U9 done (scenario invariants share one lookup and scene form per entity per tick; 4 invariants at 20K entities 0.92 to 0.17 ms a tick); full check passed (2731 tests); 2 items since sweep 7; next L1.
 - 17:35 L1 done (folder-scene stale-file sweep uses a name set; unchanged save of 10K entities 7.0 s to 32 ms); full check passed (2731 tests); 3 items since sweep 7; next L2.
+- 18:15 L2 done (inline material dedup uses a name and color index; 10K renderers with 10K materials 202 ms to 2.0 ms); full check passed (2733 tests); 4 items since sweep 7; next L5a.

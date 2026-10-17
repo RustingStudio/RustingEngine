@@ -13,6 +13,7 @@
 - New projects build in seconds once one project has built the engine: the CLI and editor share one engine build per engine version in `~/.cache/rusting/build-<version>` (second project's first `rusting run` 118 s to 1.9 s, its `target/` 1.9 GB to 46 MB).
 - `rusting run`, `test` and `cook` skip validating and cooking when no project file changed since the last cook (10,000-object scene: cook 140 ms to 1 ms, warm `run --ticks 1` 462 to 312 ms).
 - The first play of a long sound no longer stalls the frame: it streams while the clip decodes in the background (60 s MP3: 34 ms to 0.3 ms).
+- Loading or undoing in a scene with many distinct inline materials is fast again: each renderer no longer compares its material with every material in the pool (10K materials: 202 ms to 2 ms).
 - Saving a big folder-form scene is fast again: the check for removed entity files no longer compares every file with every entity (10K entities: 7 s to 32 ms).
 - Scenario invariants on big scenes run faster: checks on the same object share one lookup per tick (4 invariants at 20K objects: 0.92 to 0.17 ms a tick).
 - HUD elements and 2D cameras that follow an object no longer search every name each frame, so many name tags in a big scene cost nothing extra (50K objects: 0.024 ms per follower to 0.0002 ms).

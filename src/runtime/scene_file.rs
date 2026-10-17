@@ -3323,6 +3323,18 @@ fn prepare_assets(
     let mut assets = world
         .get_resource_mut::<AssetServer>()
         .ok_or(SceneIoError::MissingAssetServer)?;
+    // Inline materials reuse an equal one already in the pool. The pool is
+    // indexed by name and base color, so each renderer compares only the
+    // few candidates that can match, in pool order as before.
+    let key = |material: &MaterialAsset| {
+        // `+ 0.0` turns -0.0 into 0.0, which compare equal.
+        let color = material.base_color.map(|c| (c + 0.0).to_bits());
+        (material.name.clone(), color)
+    };
+    let mut pool: HashMap<_, Vec<_>> = HashMap::new();
+    for (handle, material) in assets.materials.iter() {
+        pool.entry(key(material)).or_default().push(handle);
+    }
     document
         .entities
         .iter()
@@ -3353,13 +3365,15 @@ fn prepare_assets(
                 SceneMaterial::BuiltinError => assets.fallback_material,
                 SceneMaterial::Inline(material) => {
                     let material = runtime_material(material, &mut assets)?;
-                    let existing = assets.materials.iter().find_map(
-                        |(handle, existing)| {
-                            (*existing == material).then_some(handle)
-                        },
-                    );
-                    existing
-                        .unwrap_or_else(|| assets.materials.insert(material))
+                    let candidates = pool.entry(key(&material)).or_default();
+                    let existing = candidates.iter().copied().find(|&handle| {
+                        assets.materials.get(handle) == Some(&material)
+                    });
+                    existing.unwrap_or_else(|| {
+                        let handle = assets.materials.insert(material);
+                        candidates.push(handle);
+                        handle
+                    })
                 }
             };
             Ok(Some(MeshRenderer {
@@ -3531,6 +3545,45 @@ mod tests {
         let files = std::fs::read_dir(&folder).unwrap().count();
         assert_eq!(files, 1, "temporary files left behind");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn equal_inline_materials_share_one_handle() {
+        let entities: Vec<_> = [0.5, 0.5, 0.25, 0.0, -0.0]
+            .iter()
+            .map(|shade| {
+                serde_json::json!({
+                    "id": Uuid::new_v4().to_string(),
+                    "mesh_renderer": {
+                        "mesh": "BuiltinCube", "cast_shadows": true, "receive_shadows": true,
+                        "material": {"Inline": {"name": "Material",
+                            "model": "Pbr", "alpha_mode": "Opaque",
+                            "base_color": [shade, 0.5, 0.5, 1.0],
+                            "emissive": [0.0, 0.0, 0.0], "metallic": 0.0,
+                            "roughness": 0.5, "transmission": 0.0,
+                            "ior": 1.5, "thickness": 0.0}},
+                    },
+                })
+            })
+            .collect();
+        let bytes = serde_json::to_vec(
+            &serde_json::json!({"name": "Main", "entities": entities}),
+        )
+        .unwrap();
+        let document = parse_scene_document(&bytes).unwrap();
+        let mut world = World::new();
+        world.insert_resource(AssetServer::default());
+        let handles: Vec<_> = prepare_assets(&mut world, &document)
+            .unwrap()
+            .into_iter()
+            .map(|renderer| renderer.unwrap().material)
+            .collect();
+        assert_eq!(handles[0], handles[1]);
+        assert_ne!(handles[0], handles[2]);
+        // 0.0 and -0.0 compare equal, so they share a material too.
+        assert_eq!(handles[3], handles[4]);
+        let pool = world.resource::<AssetServer>().materials.iter().count();
+        assert_eq!(pool, 1 + 3, "the fallback plus three distinct materials");
     }
 
     #[test]
