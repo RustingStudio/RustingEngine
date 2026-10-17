@@ -3087,6 +3087,35 @@ pub fn copy_directory(
 }
 
 /// Path of the executable Cargo built for the project, checked to exist.
+/// Starts a `cargo` command for a game project. Unless the user chose a
+/// target or build directory, Cargo keeps its intermediate files in one
+/// folder per engine version, so every project reuses one engine build.
+/// The game's binary still lands in the project's own `target`.
+#[must_use]
+pub fn cargo_command() -> std::process::Command {
+    let mut cargo = std::process::Command::new("cargo");
+    let chosen = [
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_BUILD_DIR",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some());
+    if let Some(shared) = shared_build_dir().filter(|_| !chosen) {
+        cargo.env("CARGO_BUILD_BUILD_DIR", shared);
+    }
+    cargo
+}
+
+/// Cargo's shared build folder for this engine version, or `None` without
+/// a user cache directory: builds in a shared temporary folder could pick
+/// up artifacts another user planted there.
+#[must_use]
+pub fn shared_build_dir() -> Option<PathBuf> {
+    crate::collab::cache_root()
+        .map(|cache| cache.join(format!("build-{}", env!("CARGO_PKG_VERSION"))))
+}
+
 pub fn built_executable(
     project_root: &std::path::Path,
     manifest: &std::path::Path,
@@ -3212,6 +3241,37 @@ mod tests {
         zip_folder(&folder, &root.join("again.zip")).unwrap();
         assert_eq!(std::fs::read(root.join("again.zip")).unwrap(), zip);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn game_builds_share_one_build_dir_unless_the_user_chose_one() {
+        let chosen = [
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+            "CARGO_BUILD_BUILD_DIR",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+        let set: Vec<_> = cargo_command()
+            .get_envs()
+            .filter(|(name, _)| *name == "CARGO_BUILD_BUILD_DIR")
+            .map(|(_, value)| value.map(PathBuf::from))
+            .collect();
+        let shared = shared_build_dir();
+        let expected: Vec<_> = shared
+            .clone()
+            .filter(|_| !chosen)
+            .map(Some)
+            .into_iter()
+            .collect();
+        assert_eq!(set, expected);
+        if let Some(shared) = shared {
+            assert!(shared.is_absolute());
+            assert!(shared.ends_with(concat!(
+                "rusting/build-",
+                env!("CARGO_PKG_VERSION")
+            )));
+        }
     }
 
     #[test]

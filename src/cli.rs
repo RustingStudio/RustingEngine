@@ -4643,7 +4643,7 @@ fn cargo(
     target: Option<&str>,
     features: &[String],
 ) -> Result<ProcessRun, CliResult> {
-    let mut cargo = Command::new("cargo");
+    let mut cargo = crate::project::cargo_command();
     cargo.arg(command);
     if crate::runtime::lease::offline() {
         cargo.arg("--offline");
