@@ -2418,6 +2418,8 @@ fn write_scene_folder(folder: &Path, bytes: &[u8]) -> std::io::Result<()> {
         &folder.join("scene.json"),
         &serde_json::to_vec_pretty(&document)?,
     )?;
+    let kept: std::collections::HashSet<_> =
+        ids.iter().map(|id| format!("{id}.json")).collect();
     for entry in std::fs::read_dir(&entities_folder)? {
         let file = entry?.path();
         // Only entity files this form writes: `<uuid>.json`.
@@ -2426,8 +2428,11 @@ fn write_scene_folder(folder: &Path, bytes: &[u8]) -> std::io::Result<()> {
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .is_some_and(|stem| Uuid::parse_str(stem).is_ok());
-        let gone =
-            entity && !ids.iter().any(|id| entity_file(folder, *id) == file);
+        let gone = entity
+            && !file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| kept.contains(name));
         if gone {
             super::lease::check_write(&file)?;
             let before = super::journal::active()

@@ -1653,6 +1653,7 @@ mod tests {
         )
         .unwrap();
         assert!(!lamp.exists());
+        assert!(file(CUBE).exists(), "kept entities keep their files");
         let document = crate::runtime::read_scene_document(&path).unwrap();
         assert_eq!(document.entities.len(), 1);
         assert_eq!(document.entities[0].name.as_deref(), Some("Box"));
