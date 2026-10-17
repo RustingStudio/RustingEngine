@@ -783,6 +783,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cameras_2d_follow_a_renamed_or_despawned_target_to_its_successor() {
+        use super::super::Name;
+        use std::time::Duration;
+        let mut app = super::super::App::new();
+        let first =
+            app.spawn((Name("Player".into()), Transform::new([1.0, 0.0, 0.0])));
+        let camera = app.spawn((
+            super::super::Camera::default(),
+            Transform::default(),
+            Camera2d {
+                target: "Player".into(),
+                smoothing: 0.0,
+                ..Camera2d::default()
+            },
+        ));
+        let x_after_update = |app: &mut super::super::App| {
+            app.update(Duration::from_millis(16)).unwrap();
+            app.world().get::<Transform>(camera).unwrap().position[0]
+        };
+        assert_eq!(x_after_update(&mut app), 1.0);
+        let second =
+            app.spawn((Name("Player".into()), Transform::new([2.0, 0.0, 0.0])));
+        app.world_mut().get_mut::<Name>(first).unwrap().0 = "Old".into();
+        assert_eq!(x_after_update(&mut app), 2.0);
+        app.world_mut().despawn(second);
+        app.spawn((Name("Player".into()), Transform::new([3.0, 0.0, 0.0])));
+        assert_eq!(x_after_update(&mut app), 3.0);
+    }
+
+    #[test]
     fn cameras_2d_follow_smoothly_stay_in_limits_and_fit_pixels() {
         use super::super::{Camera, GlobalTransform, Name, Projection};
         use std::time::Duration;
@@ -963,13 +993,19 @@ impl Default for Camera2d {
 pub(super) fn follow_cameras_2d(
     time: Res<FrameTime>,
     input: Res<RuntimeInput>,
-    targets: Query<(&super::Name, &super::GlobalTransform), Without<Camera2d>>,
+    targets: Query<
+        (Entity, &super::Name, &super::GlobalTransform),
+        Without<Camera2d>,
+    >,
     mut cameras: Query<(
         &mut Camera2d,
         &mut super::Camera,
         &mut Transform,
         &mut super::GlobalTransform,
     )>,
+    mut found: bevy_ecs::system::Local<
+        std::collections::HashMap<String, Entity>,
+    >,
 ) {
     let dt = time.delta.as_secs_f32();
     let [width, height] = input.viewport_size();
@@ -977,12 +1013,10 @@ pub(super) fn follow_cameras_2d(
         let mut center = follow
             .center
             .unwrap_or([transform.position[0], transform.position[1]]);
-        let goal = targets
-            .iter()
-            .find(|(name, _)| {
-                !follow.target.is_empty() && name.as_str() == follow.target
-            })
-            .map(|(_, target)| {
+        let goal = (!follow.target.is_empty())
+            .then(|| super::find_named(&mut found, &follow.target, &targets))
+            .flatten()
+            .map(|(.., target)| {
                 let at = target.matrix[3];
                 [at[0] + follow.offset[0], at[1] + follow.offset[1]]
             });

@@ -1077,6 +1077,24 @@ pub fn run_edit_mode_systems(world: &mut World) {
     }
 }
 
+/// The first object named `name`. The match is kept in `found`, so later
+/// frames skip the scan while that object exists and keeps the name.
+pub(super) fn find_named<'a, F: bevy_ecs::query::QueryFilter>(
+    found: &mut std::collections::HashMap<String, Entity>,
+    name: &str,
+    objects: &'a bevy_ecs::system::Query<(Entity, &Name, &GlobalTransform), F>,
+) -> Option<(Entity, &'a Name, &'a GlobalTransform)> {
+    let kept = found.get(name).and_then(|&entity| objects.get(entity).ok());
+    if let Some(hit) = kept.filter(|(_, named, _)| named.as_str() == name) {
+        return Some(hit);
+    }
+    let hit = objects
+        .iter()
+        .find(|(_, named, _)| named.as_str() == name)?;
+    found.insert(name.to_owned(), hit.0);
+    Some(hit)
+}
+
 /// Despawns `entity` and its children, deepest first.
 pub(crate) fn despawn_tree(world: &mut World, entity: Entity) {
     let children = world
