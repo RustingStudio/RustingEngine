@@ -616,10 +616,16 @@ impl<T: Send + 'static> Assets<T> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((key, result));
         };
-        match asset_pool() {
-            Some(pool) => pool.spawn(job),
-            None => rayon::spawn(job),
-        }
+        spawn_on_asset_pool(job);
+    }
+}
+
+/// Runs `job` on the asset pool, or on the global Rayon pool if the asset
+/// pool could not start.
+pub(crate) fn spawn_on_asset_pool(job: impl FnOnce() + Send + 'static) {
+    match asset_pool() {
+        Some(pool) => pool.spawn(job),
+        None => rayon::spawn(job),
     }
 }
 
