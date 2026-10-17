@@ -690,12 +690,21 @@ known issue noted in its test.
   once, remove `entities` before cloning, compare by reference, and format
   only reported paths.
   - T7 Done: `dropped_fields` no longer converts or clones the whole document. The settings are compared through a `SceneDocument` with no entities, and each entity is converted on its own with `to_value(entity)` and compared on the rayon pool; `par_extend` keeps the reports in entity order. `collect_dropped` skips `entities` or `components` by key instead of cloning to remove them, and grows one path buffer in place, so a path is copied only when a field is reported. The second parse of the file stays (0.25 s), since `read_scene` decodes straight into `SceneDocument`. Probe on 50K: `dropped_field_diagnostics` 1.33 s to about 0.35 s. `rusting validate` on a 50K-cube project (`t7gen.py`, 93 MB), the two binaries run in turn, 3 runs each (`target/perf-loop/t7-ab-*`, load average 2.2): before 1503, 1468, 1502 ms, median 1.50 s; after 520, 501, 522 ms, median 0.52 s (2.9x, under the 0.7 s budget; `lint` is 0.36 s); the JSON output is byte-identical. Test: `dropped_fields_keep_entity_order_and_escape_keys`. Full check passed (2707 tests; one earlier run hit "Text file busy" in `a_scenario_folder_runs_every_scenario_in_the_one_build`, which passes alone and on the rerun).
-- [ ] **X4 Asset loads on their own pool.** `assets/mod.rs:603` runs
+- [x] **X4 Asset loads on their own pool.** `assets/mod.rs:603` runs
   blocking file reads and decodes through `rayon::spawn` on the global pool,
   which the physics narrowphase and islands also use
   (`cpu_physics.rs:2789`, `:3124`). Use a 2-4 thread
   `rayon::ThreadPoolBuilder` pool. Verify: p99 fixed tick while streaming
   50 textures.
+  Done: `spawn_load` (`assets/mod.rs`) runs on `asset_pool()`, a
+  `rusting-assets-*` pool of half the cores clamped to 2-4 threads, with
+  `rayon::spawn` as the fallback if the pool cannot start. Bench (temporary
+  release test, removed): 1200 boxes settling on CPU physics while 50
+  2048x2048 noise PNGs load through `load_async`. The tick p99 during the
+  loads went from 121.2, 108.5 and 107.9 ms to 2.5, 4.5 and 3.0 ms (median
+  108.5 to 3.0 ms). Before, one tick waited for the whole burst. The idle
+  p99 stayed about 1.4 ms. The 50 loads take 118 to 156 ms (median) on the
+  smaller pool. Test: `async_loads_run_off_the_global_rayon_pool`.
 - [ ] **U10 Clip decode off the main thread, and a lock-free meter.**
   `audio_output.rs:512-545` decodes the whole clip on first play, which
   hitches 10-100 ms for long clips. Streaming plays also stat the file on
@@ -1555,3 +1564,4 @@ test code) found no per-frame allocation or scan.
 - 2026-10-17 12:00 T13 done (regression scenes split into 8 tests, both runs on threads; 186.7 to 57.3 s, library suite 211 to 89 s); full check passed; commit follows 63b8b90; 1 item since sweep 6; next T9.
 - 12:19 T9 done (shared Cargo build dir per engine version: a second new project's first run 118-132 s to 1.9 s, `target/` 1.9 GB to 46 MB; the 7.1 s scene-edit rebuild did not reproduce); full check passed (2723 tests); 2 items since sweep 6; next T8.
 - 12:58 T8 split into T8a-T8c; T8a done (cook skipped on an unchanged project: cook 140 to 1 ms, warm `run --ticks 1` 462 to 312 ms at 10K entities); T8b blocked (owner decision, CLI output change), T8c blocked (120 ms cargo no-op, would redo Cargo's freshness check); full check passed (2725 tests); 3 items since sweep 6; next X4.
+- 13:45 X4 done (asset loads on their own 2-4 thread pool: tick p99 during 50 texture loads 108.5 to 3.0 ms); full check passed (2727 tests); 4 items since sweep 6; next U10.
