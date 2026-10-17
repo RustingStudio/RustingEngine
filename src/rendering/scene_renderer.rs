@@ -1354,13 +1354,18 @@ struct PhysicsContactGrid {
     snapshot: Subbuffer<[GpuBodyState]>,
     /// Count and indices of the bodies too big for one cell.
     oversized: Subbuffer<[u32]>,
-    /// One workgroup per oversized body, written by the contact pass.
+    /// One workgroup per part of each oversized body, written by the
+    /// contact pass.
     oversized_dispatch: Subbuffer<[DispatchIndirectCommand]>,
+    /// Partial contact results of the oversized parts, four vec4 each.
+    oversized_parts: Subbuffer<[[f32; 16]]>,
 }
 
 impl PhysicsContactGrid {
     /// `CELL_SLOTS` in `physics_contacts.comp`.
     const CELL_SLOTS: u64 = 16;
+    /// `OVERSIZED_PARTS` in `physics_contacts.comp`.
+    const OVERSIZED_PARTS: u64 = 64;
 
     fn new(
         allocator: &Arc<StandardMemoryAllocator>,
@@ -1425,6 +1430,17 @@ impl PhysicsContactGrid {
                 },
                 device(),
                 1,
+            )
+            .map_err(error)?,
+            // Room for every body, and for all parts of up to 1024
+            // oversized bodies; fewer parts each past that. The shader's
+            // `parts_per_body` assumes this size for `capacity` bodies.
+            oversized_parts: Buffer::new_slice(
+                allocator.clone(),
+                info(),
+                device(),
+                (capacity as u64)
+                    .max((capacity as u64 * Self::OVERSIZED_PARTS).min(65536)),
             )
             .map_err(error)?,
         })
@@ -1952,8 +1968,10 @@ pub struct SceneRenderer {
     /// each step.
     physics_grid_pipeline: Arc<ComputePipeline>,
     physics_contact_pipeline: Arc<ComputePipeline>,
-    /// Contacts of bodies too big for one grid cell, a workgroup each.
+    /// Contacts of bodies too big for one grid cell, split between
+    /// workgroups, then the pass combining the parts.
     physics_oversized_pipeline: Arc<ComputePipeline>,
+    physics_oversized_reduce_pipeline: Arc<ComputePipeline>,
     /// Hashes GPU body state after each step (`physics_hash.comp`).
     physics_hash_pipeline: Arc<ComputePipeline>,
     physics_contact_grid: Option<PhysicsContactGrid>,
@@ -2200,6 +2218,10 @@ impl SceneRenderer {
             &queue,
             physics_oversized_shader::load(queue.device().clone()),
         )?;
+        let physics_oversized_reduce_pipeline = create_compute_pipeline(
+            &queue,
+            physics_oversized_reduce_shader::load(queue.device().clone()),
+        )?;
         let physics_hash_pipeline = create_compute_pipeline(
             &queue,
             physics_hash_shader::load(queue.device().clone()),
@@ -2397,6 +2419,10 @@ impl SceneRenderer {
             &*physics_oversized_pipeline,
             "GPU physics oversized contacts",
         );
+        name_object(
+            &*physics_oversized_reduce_pipeline,
+            "GPU physics oversized contact reduce",
+        );
         name_object(&*physics_hash_pipeline, "GPU physics state hash");
         name_object(&*cull_pipeline, "Culling");
         name_object(&*depth_pyramid_copy_pipeline, "Depth pyramid copy");
@@ -2449,6 +2475,7 @@ impl SceneRenderer {
             physics_grid_pipeline,
             physics_contact_pipeline,
             physics_oversized_pipeline,
+            physics_oversized_reduce_pipeline,
             physics_hash_pipeline,
             physics_contact_grid: None,
             cull_pipeline,
@@ -4394,6 +4421,7 @@ impl SceneRenderer {
                 &self.physics_grid_pipeline,
                 &self.physics_contact_pipeline,
                 &self.physics_oversized_pipeline,
+                &self.physics_oversized_reduce_pipeline,
             ]
             .map(|pipeline| {
                 let layout = pipeline.layout().set_layouts()[0].clone();
@@ -4411,6 +4439,10 @@ impl SceneRenderer {
                     ),
                     WriteDescriptorSet::buffer(14, grid.oversized.clone()),
                     WriteDescriptorSet::buffer(15, observer_buffer.clone()),
+                    WriteDescriptorSet::buffer(
+                        16,
+                        grid.oversized_parts.clone(),
+                    ),
                 ]
                 .into_iter()
                 .filter(|write| {
@@ -4425,8 +4457,10 @@ impl SceneRenderer {
                 .map(|set| (pipeline.clone(), set))
                 .map_err(|error| SceneRenderError(error.to_string()))
             });
-            let [grid_set, contact_set, oversized_set] = contact_sets;
-            let contact_sets = [grid_set?, contact_set?, oversized_set?];
+            let [grid_set, contact_set, oversized_set, reduce_set] =
+                contact_sets;
+            let contact_sets =
+                [grid_set?, contact_set?, oversized_set?, reduce_set?];
             // A custom shader's layout holds only the bindings it uses.
             let condition_sets = condition_pipelines
                 .iter()
@@ -4606,14 +4640,18 @@ impl SceneRenderer {
                         .map_err(|error| SceneRenderError(error.to_string()))?
                         .fill_buffer(grid.oversized.clone().slice(0..1), 0)
                         .map_err(|error| SceneRenderError(error.to_string()))?;
-                    // Grid, contacts, then the oversized bodies through the
-                    // workgroup count the contact pass wrote.
+                    // Grid, contacts, then the oversized bodies and their
+                    // reduce through the workgroup count the contact pass
+                    // wrote.
                     for (index, (pipeline, set)) in
                         resources.5.iter().enumerate()
                     {
                         passes.part(
                             &mut commands,
-                            Some(["grid", "contacts", "oversized"][index]),
+                            Some(
+                                ["grid", "contacts", "oversized", "oversized"]
+                                    [index],
+                            ),
                         )?;
                         commands
                             .bind_pipeline_compute(pipeline.clone())
@@ -4635,7 +4673,7 @@ impl SceneRenderer {
                             })?;
                         count_work(&recorded, 0, 1, 0);
                         self.counters.physics_dispatches += 1;
-                        let dispatch = if index == 2 {
+                        let dispatch = if index >= 2 {
                             unsafe {
                                 commands.dispatch_indirect(
                                     grid.oversized_dispatch.clone(),
@@ -13609,6 +13647,15 @@ mod physics_oversized_shader {
     }
 }
 
+mod physics_oversized_reduce_shader {
+    vulkano_shaders::shader! {
+        ty: "compute",
+        include: ["src/shaders"],
+        path: "src/shaders/compute/physics_contacts.comp",
+        define: [("OVERSIZED_REDUCE", "1")],
+    }
+}
+
 mod physics_hash_shader {
     vulkano_shaders::shader! {
         ty: "compute",
@@ -19559,10 +19606,10 @@ mod tests {
             )
         };
         let (states, diagnostics, counters) = run(DeviceSize::MAX);
-        // CONTACT_ROUNDS grid, contact and oversized-body passes, the
+        // CONTACT_ROUNDS grid, contact, oversized-body and reduce passes, the
         // built-in step, and the state hash; frame 119's readback (an empty
         // event header) landed in frame 120's counters.
-        assert_eq!(counters.physics_dispatches, 3 * CONTACT_ROUNDS + 2);
+        assert_eq!(counters.physics_dispatches, 4 * CONTACT_ROUNDS + 2);
         assert_eq!(counters.physics_event_bytes, 32);
         // The test blocks on each frame, so nothing waits a frame.
         assert_eq!(counters.physics_readback_latency_frames, 0);
