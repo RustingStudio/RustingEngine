@@ -8,6 +8,7 @@
 use std::time::{Duration, Instant};
 
 use bevy_ecs::entity::Entity;
+use serde::{Deserialize, Serialize};
 
 use super::{
     AxisLock, Cloth, ClothSettings, ClothVolume, Collider, ColliderShape,
@@ -16,6 +17,7 @@ use super::{
     RigidBody, RigidBodyKind, SoftBody, SoftBodySettings, SoftBodyVolume,
     Vehicle,
 };
+use crate::rendering::benchmark::{REGRESSION_NOISE_MS, REGRESSION_TOLERANCE};
 use crate::{App, Transform};
 
 /// One standard scene.
@@ -87,6 +89,113 @@ pub struct SuiteScore {
     pub steps: u32,
     pub mean_step: Duration,
     pub error: f32,
+}
+
+/// One scene's line of a [`SuiteReport`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SuiteEntry {
+    /// [`SuiteScene::name`], with ` 2d` for a 2D run.
+    pub name: String,
+    pub size: usize,
+    pub steps: u32,
+    pub mean_step_ms: f64,
+    pub error: f32,
+}
+
+/// A whole `physics_suite` run. Stored as JSON, it is a baseline for later
+/// runs, under the render benchmark's rules (see [`Self::regressions`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SuiteReport {
+    /// The CPU that ran it; step times compare only on the same one.
+    pub machine: String,
+    pub scenes: Vec<SuiteEntry>,
+}
+
+/// Absolute growth of a scene's error below which it is not a regression.
+/// The solvers are deterministic, so errors repeat exactly on one build.
+pub const SUITE_ERROR_NOISE: f32 = 1e-4;
+
+impl SuiteReport {
+    /// A report of `scores` on this machine; `2d` marks the 2D runs.
+    #[must_use]
+    pub fn new(scores: &[(SuiteScore, bool)]) -> Self {
+        Self {
+            machine: cpu_name(),
+            scenes: scores
+                .iter()
+                .map(|(score, flat)| SuiteEntry {
+                    name: if *flat {
+                        format!("{} 2d", score.scene.name())
+                    } else {
+                        score.scene.name().to_owned()
+                    },
+                    size: score.size,
+                    steps: score.steps,
+                    mean_step_ms: score.mean_step.as_secs_f64() * 1000.0,
+                    error: score.error,
+                })
+                .collect(),
+        }
+    }
+
+    /// Material regressions of `self` against `baseline`, one line each.
+    ///
+    /// The runs must hold the same scenes, sizes and steps. An error that
+    /// grows past [`REGRESSION_TOLERANCE`] and [`SUITE_ERROR_NOISE`] is a
+    /// regression; a step time that grows past the tolerance and
+    /// [`REGRESSION_NOISE_MS`] is one only on the same machine.
+    #[must_use]
+    pub fn regressions(&self, baseline: &Self) -> Vec<String> {
+        let shape = |report: &Self| {
+            report
+                .scenes
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.size, entry.steps))
+                .collect::<Vec<_>>()
+        };
+        if shape(self) != shape(baseline) {
+            return vec![format!(
+                "scenes {:?} do not match baseline {:?}",
+                shape(self),
+                shape(baseline)
+            )];
+        }
+        let tolerance = REGRESSION_TOLERANCE as f32;
+        let mut found = Vec::new();
+        for (now, then) in self.scenes.iter().zip(&baseline.scenes) {
+            let limit = (then.error.abs() * (1.0 + tolerance))
+                .max(then.error.abs() + SUITE_ERROR_NOISE);
+            if now.error.abs() > limit {
+                found.push(format!(
+                    "{} error rose from {:.4} to {:.4}",
+                    now.name, then.error, now.error
+                ));
+            }
+            let limit = (then.mean_step_ms * (1.0 + REGRESSION_TOLERANCE))
+                .max(then.mean_step_ms + REGRESSION_NOISE_MS);
+            if self.machine == baseline.machine && now.mean_step_ms > limit {
+                found.push(format!(
+                    "{} step rose from {:.3} ms to {:.3} ms",
+                    now.name, then.mean_step_ms, now.mean_step_ms
+                ));
+            }
+        }
+        found
+    }
+}
+
+/// The CPU's model name from `/proc/cpuinfo`, or the architecture where
+/// that file is missing.
+fn cpu_name() -> String {
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|info| {
+            info.lines()
+                .find_map(|line| line.strip_prefix("model name"))
+                .and_then(|rest| rest.split_once(':'))
+                .map(|(_, name)| name.trim().to_owned())
+        })
+        .unwrap_or_else(|| std::env::consts::ARCH.to_owned())
 }
 
 const DT: f64 = 1.0 / 60.0;
@@ -946,6 +1055,39 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suite_report_flags_error_growth_and_same_machine_step_growth() {
+        let entry = |name: &str, step: f64, error: f32| SuiteEntry {
+            name: name.to_owned(),
+            size: 20,
+            steps: 600,
+            mean_step_ms: step,
+            error,
+        };
+        let report = |machine: &str, entries| SuiteReport {
+            machine: machine.to_owned(),
+            scenes: entries,
+        };
+        let base =
+            report("cpu", vec![entry("a", 2.0, 0.1), entry("b", 0.1, 0.0)]);
+        // Noise: 5% error growth, 0.3 ms on 2 ms, 50 us on 0.1 ms.
+        let noisy = report(
+            "cpu",
+            vec![entry("a", 2.3, 0.105), entry("b", 0.15, 0.00005)],
+        );
+        assert!(noisy.regressions(&base).is_empty());
+        let worse =
+            report("cpu", vec![entry("a", 3.0, 0.2), entry("b", 0.1, 0.0)]);
+        assert_eq!(worse.regressions(&base).len(), 2);
+        let elsewhere = report("other", worse.scenes.clone());
+        assert_eq!(
+            elsewhere.regressions(&base),
+            vec!["a error rose from 0.1000 to 0.2000"]
+        );
+        let fewer = report("cpu", vec![entry("a", 2.0, 0.1)]);
+        assert!(fewer.regressions(&base)[0].contains("do not match"));
+    }
 
     #[test]
     fn standard_scenes_stay_within_their_error_bounds() {

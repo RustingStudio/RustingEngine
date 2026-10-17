@@ -108,7 +108,9 @@ pub use particles::*;
 pub use physics_benchmark::{
     BenchmarkBody, PhysicsBenchmark, BENCHMARK_TOWER_HEIGHT,
 };
-pub use physics_suite::{SuiteScene, SuiteScore};
+pub use physics_suite::{
+    SuiteEntry, SuiteReport, SuiteScene, SuiteScore, SUITE_ERROR_NOISE,
+};
 pub use player::*;
 pub use ragdoll::*;
 pub use render_benchmark::*;
