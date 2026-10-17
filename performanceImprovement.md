@@ -1421,6 +1421,72 @@ bench-only M3 scenes): no per-frame allocation or scan on an engine path.
     40% (median of 3), with a test that the draw order of tied depths is
     unchanged.
 
+### Sweep 6 (2026-10-17, after M3f, M3g, M3h, N1 and T7)
+
+Benchmarks in `target/perf-loop/sweep6/`, with `strata` kernels on the GPU.
+Counters match sweep 5 (Eco 13 draws, High 23, bears 241, upload bytes
+equal). Eco frame mean 3.45 ms, CPU 0.55 ms; High 4.87 ms, CPU 0.65 ms; Eco
+50K bears 11.9 ms, CPU 3.54 ms. 100K falling: `contacts` 121.8-122.0 ms,
+CPU fixed 2.24 ms per tick, extract 4.8-5.1 ms a frame. physics_suite
+step times are within noise of sweep 5. No engine frame code changed since
+sweep 5, so the Nsight hot spots of sweep 5 stand; this sweep timed the
+tools instead, which no round had covered past `validate` and `lint`.
+
+`rusting` scene commands on the 50K-cube T7 project (93 MB, 3 runs each,
+load average 1.2): `scene inspect --summary` 0.64 s, `scene map` 0.11 s,
+`scene query --name` 0.21 s, `project summary` 0.21 s, `validate` and
+`fix --dry-run` 0.54 s (both 1.49 s before T7), `lint` 0.35 s, `diff` of
+the scene with itself 2.49 s (linear: 0.26, 0.53, 1.05 s at 5K, 10K, 20K),
+and `scene patch --dry-run` with one `set` 167-187 s. The grep audit of the
+code changed since sweep 5 (the N1 observers, T7, the M3f-M3h bench and
+test code) found no per-frame allocation or scan.
+
+- [ ] **P8 `scene patch` is quadratic in the entity count.**
+  - The problem: `apply_tracked` (`scene_patch.rs:844-851`) clones the
+    whole entity list before each operation, then tests every entity with
+    `previous.contains(entity)`, a deep `Value` comparison against every
+    entity of the copy. Then `untouched` (`:856`) formats every entity
+    twice with `to_string`.
+  - Evidence: one `set` operation with `--dry-run`: 0.99 s at 5K, 3.2 s at
+    10K, 17.0 s at 20K, 167-187 s at 50K. An agent or script that edits a
+    big scene waits minutes per patch.
+  - Fix: `apply_operation` already knows which entities it changed. Have it
+    return their ids (or compare `entities[i]` with `previous[i]` by
+    position, with an id map only when the length changed), and drop the
+    per-operation clone. Mark untouched entities by id instead of by
+    string.
+  - Gate: one-`set` patch on 50K under 2 s; `touched` and the
+    `InvalidObject` operation numbers unchanged (the existing patch tests
+    pass), plus a test that a patch which changes one entity of many names
+    only that entity.
+- [ ] **P9 Collab `diff_scene` is quadratic, and the editor runs it every
+  100 ms.**
+  - The problem: `diff_scene` (`collab/ops.rs:96`) finds each new entity's
+    base with a linear `find` over the old list, and each old entity's
+    deletion with `new.iter().any` (`:124`). `send_local_changes`
+    (`editor/collab_panel.rs:862`) calls it every `SCENE_POLL` (100 ms) in
+    a session, and a received op calls it through `pending_keys` (`:841`)
+    and again at `:848`, all on the editor's main thread.
+  - Evidence: one changed field: 8.5 ms at 1K entities, 0.89 s at 10K,
+    3.46 s at 20K (release, a scratch timing test). A 10K-entity collab
+    session spends most of every second diffing.
+  - Fix: index the old entities by id in a `HashMap<&str, &Map>` and the
+    new ids in a `HashSet<&str>` once per call. The op order stays the new
+    list's order, so the output is the same.
+  - Gate: `diff_scene` at 10K under 20 ms, and the existing `collab::ops`
+    tests pass.
+- [ ] **P10 `scene inspect` parses the scene twice.**
+  - The problem: `inspect_scene` (`cli.rs:1638`) reads and parses the
+    whole file into a `serde_json::Value` again only to read
+    `format_version`.
+  - Evidence: 0.64 s at 50K, against 0.21 s for `scene query`, which reads
+    the scene once.
+  - Fix: deserialize the bytes into a struct with only `format_version`
+    (serde skips the rest without building values), or read the version
+    in `decode_scene` before the migration.
+  - Gate: `scene inspect --summary` at 50K under 0.4 s, with the same
+    output (`scene_version` still reports an old scene's version).
+
 ## Loop log
 
 - 2026-10-16 18:40 M2a done (baseline compare, JSON stdout, driver drift warnings); full check passed; next M2b.
@@ -1460,3 +1526,4 @@ bench-only M3 scenes): no per-frame allocation or scan on an engine path.
 - 2026-10-17 08:45 M3h done (load test: 50 1024x1024 textures and 200 prefab copies, first playable frame 320 ms cooked, 326 ms source); M3 done, claim dropped; full check passed; commit follows 825cc1a; next N1.
 - 2026-10-17 09:15 N1 done (name index kept by `Name` observers, scan dropped; `debris 100000` first frame 10.74 s to 0.26 s); full check passed; commit follows 1579681; 4 items since sweep 5; next T7.
 - 2026-10-17 10:05 T7 done (`dropped_fields` compares entities one at a time on rayon, no whole-document clones; `validate` on 50K 1.50 s to 0.52 s, same output); full check passed; commit follows f1af956; 5 items since sweep 5; next discovery sweep 6.
+- 2026-10-17 11:40 Discovery sweep 6 (benchmarks plus `rusting` scene commands at 50K): counters match sweep 5; T7 also made `fix` 1.49 to 0.54 s; added P8 (`scene patch` quadratic, 170 s at 50K), P9 (collab `diff_scene` quadratic, 0.89 s at 10K every 100 ms) and P10 (`scene inspect` parses twice); next T13.
