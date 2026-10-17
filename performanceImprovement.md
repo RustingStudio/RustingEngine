@@ -651,9 +651,21 @@ known issue noted in its test.
 
 ### Load and editor (lane: tools for load and save, editor for UI)
 
-- [ ] **L1 O(N) folder-scene save.** `scene_file.rs:2430` scans every id
+- [x] **L1 O(N) folder-scene save.** `scene_file.rs:2430` scans every id
   and allocates a `PathBuf` per compare, which is O(N²). Use a
   `HashSet<Uuid>`.
+  - Done: `write_scene_folder` keeps the written file names
+    (`<id>.json`) in a `HashSet` and checks each file in `entities/`
+    against it, so the stale-file sweep is O(N). The set holds file names
+    rather than `Uuid`s, so a file the old compare deleted (an uppercase
+    or braced UUID name) is still deleted. Bench (temporary ignored release
+    test, removed): an unchanged save of a folder scene, median of 3 per
+    run, 2000 entities 388.6 / 391.9 / 388.9 ms before and 5.5 / 6.1 /
+    6.1 ms after; 10000 entities 6950 / 7092 / 7014 ms before and 31.7 /
+    32.5 / 31.6 ms after (median 7.0 s to 32 ms). Test:
+    `a_patch_on_a_folder_form_scene_rewrites_only_the_changed_entity` now
+    also checks that a kept entity keeps its file.
+    Full check passed (2731 tests).
 - [ ] **L2 Material dedup by hash map.** `scene_file.rs:3351` scans the
   material pool for every renderer, on every load and every Undo.
 - [ ] **L3 Big lists collapsed in the inspector.**
@@ -1658,3 +1670,4 @@ audited hot reload and audio, which no round had covered.
 - 15:30 Discovery sweep 7 (benchmarks, plus an audit of hot reload and audio): counters match sweep 6, times within noise (`fracture_drop` jumps 0.90-1.61 ms between runs); added P11 (hot reload stats every watched file on the main thread every 500 ms, about 1.3 ms at 1000 assets); next U6.
 - 16:00 U6 done (follow targets cached by name; camera follow at 50K names 0.024 to 0.0002 ms); 1 item since sweep 7; full check passed (2731 tests); next U9.
 - 16:55 U9 done (scenario invariants share one lookup and scene form per entity per tick; 4 invariants at 20K entities 0.92 to 0.17 ms a tick); full check passed (2731 tests); 2 items since sweep 7; next L1.
+- 17:35 L1 done (folder-scene stale-file sweep uses a name set; unchanged save of 10K entities 7.0 s to 32 ms); full check passed (2731 tests); 3 items since sweep 7; next L2.
