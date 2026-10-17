@@ -2,12 +2,22 @@
 
 ## [2.6.1] - 2026-10-18
 
-Fixes for problems found while building a game on 2.6.0: game code can now build and draw its own meshes, read raw mouse movement for mouse look, and test that look in scenarios, and `rusting new` says which engine a new game uses. Scenes, save files and game code from 2.6.0 work unchanged.
+Fixes for problems found while building a game on 2.6.0: game code can now build and draw its own meshes, read raw mouse movement for mouse look, and test that look in scenarios, and `rusting new` says which engine a new game uses. The editor gets three fixes left over from the code audit. Scenes, save files and game code from 2.6.0 work unchanged.
 
 ### Game code
 
 - Game code can now draw meshes it builds itself, such as terrain chunks: `scene.create_mesh(mesh)` registers a mesh, `scene.spawn_mesh(name, transform, mesh, material)` shows it, and `scene.edit_mesh(handle, |mesh| ...)` changes it in place so every object using it updates on the next frame. `rusting docs show api/MeshAsset` explains the fields, including that a vertex color tints the material.
 - `scene.mouse_motion()` gives the raw mouse movement since the last frame, for a game's own mouse look. It keeps counting while the cursor is captured.
+
+### Editor
+
+- The Hierarchy panel no longer rebuilds its tree every frame, only when an object is added, removed, renamed or moved to another parent, so big scenes stay responsive while you work.
+- Hold Ctrl while dragging a face of a reflection probe's box to move only that face. The opposite face stays where it is, and the probe moves to stay in the middle of its box.
+- During Play, clicking an object simulated on the GPU, and focusing on it with F, now use where the object is drawn, not where it started.
+
+### Removed
+
+- `rusting_engine::input` (`InputState`, `set_mouse_capture`) and `rusting_engine::rendering::camera` (`camera_rotate` and its matrix helpers) are gone. They belonged to the old renderer removed in 1.4.0 and nothing used them. Use `RuntimeInput` and the ECS `Camera` instead.
 
 ### Tests and tools
 

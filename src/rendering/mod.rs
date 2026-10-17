@@ -21,7 +21,6 @@ macro_rules! assert_shader_layout {
 }
 
 pub mod benchmark;
-pub mod camera;
 pub mod capture;
 pub mod compute_profile;
 /// Compatibility path for physics profiles; the legacy pipeline registry is gone.

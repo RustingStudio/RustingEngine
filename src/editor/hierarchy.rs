@@ -11,8 +11,12 @@ use crate::runtime::{
     RigidBody, SpotLight, Visibility,
 };
 use crate::Transform;
+use bevy_ecs::prelude::Resource;
+use bevy_ecs::query::{Has, Without};
 use nalgebra::Matrix4;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use super::{gui_elements, AssetRequest, EditorState, EntityRequest};
 
@@ -24,14 +28,20 @@ pub(super) struct HierarchyItem {
     pub(super) entity: Entity,
     pub(super) name: String,
     pub(super) depth: usize,
-    pub(super) transform: Option<Transform>,
 }
 
 struct RawHierarchyItem {
     entity: Entity,
     name: String,
     parent: Option<Entity>,
-    transform: Option<Transform>,
+}
+
+/// The last tree built, reused while no listed entity, name or parent
+/// changed.
+#[derive(Resource)]
+struct HierarchyCache {
+    signature: u64,
+    items: Arc<[HierarchyItem]>,
 }
 
 fn is_preview_spawned(state: &EditorState, entity: Entity) -> bool {
@@ -41,30 +51,66 @@ fn is_preview_spawned(state: &EditorState, entity: Entity) -> bool {
         .is_some_and(|before| !before.contains(&entity))
 }
 
+type HierarchyRow<'a> =
+    (Entity, Option<&'a Name>, Option<&'a Parent>, Has<Transform>);
+type HierarchyFilter = (
+    Without<crate::runtime::TileOf>,
+    Without<crate::runtime::FluidParticle>,
+);
+
 /// Builds a parent-first tree where every child directly follows its parent.
-pub(super) fn collect_entities(world: &mut World) -> Vec<HierarchyItem> {
-    let mut query = world.query_filtered::<(
+/// The tree is cached: a frame where no listed entity, name or parent
+/// changed only hashes the rows instead of sorting and rebuilding them.
+pub(super) fn collect_entities(world: &mut World) -> Arc<[HierarchyItem]> {
+    let mut query = world.query_filtered::<HierarchyRow, HierarchyFilter>();
+    let mut hasher = DefaultHasher::new();
+    for (entity, name, parent, _) in query.iter(world).filter(is_listed) {
+        (
+            entity,
+            name.map(|name| name.0.as_str()),
+            parent.map(|p| p.0),
+        )
+            .hash(&mut hasher);
+    }
+    let signature = hasher.finish();
+    if let Some(cache) = world.get_resource::<HierarchyCache>() {
+        if cache.signature == signature {
+            return Arc::clone(&cache.items);
+        }
+    }
+    let items: Arc<[HierarchyItem]> = build_tree(world, &mut query).into();
+    world.insert_resource(HierarchyCache {
+        signature,
+        items: Arc::clone(&items),
+    });
+    items
+}
+
+fn is_listed(
+    (_, name, parent, has_transform): &(
         Entity,
         Option<&Name>,
         Option<&Parent>,
-        Option<&Transform>,
-    ), (
-        bevy_ecs::query::Without<crate::runtime::TileOf>,
-        bevy_ecs::query::Without<crate::runtime::FluidParticle>,
-    )>();
+        bool,
+    ),
+) -> bool {
+    name.is_some() || parent.is_some() || *has_transform
+}
+
+fn build_tree(
+    world: &World,
+    query: &mut bevy_ecs::query::QueryState<HierarchyRow, HierarchyFilter>,
+) -> Vec<HierarchyItem> {
     let mut raw = query
         .iter(world)
-        .filter(|(_, name, parent, transform)| {
-            name.is_some() || parent.is_some() || transform.is_some()
-        })
-        .map(|(entity, name, parent, transform)| RawHierarchyItem {
+        .filter(is_listed)
+        .map(|(entity, name, parent, _)| RawHierarchyItem {
             entity,
             name: name.map_or_else(
                 || format!("Entity {entity:?}"),
                 |name| name.0.clone(),
             ),
             parent: parent.map(|parent| parent.0),
-            transform: transform.copied(),
         })
         .collect::<Vec<_>>();
     // Sorting once gives every group of siblings a stable readable order.
@@ -126,7 +172,6 @@ fn append_branch(
         entity: item.entity,
         name: item.name.clone(),
         depth,
-        transform: item.transform,
     });
     if let Some(child_indexes) = children.get(&item.entity) {
         for child in child_indexes {
@@ -750,7 +795,7 @@ fn select_item(
     state.selected = Some(item.entity);
     state.rename_draft = item.name.clone();
     state.rename_target = None;
-    *edited_transform = item.transform;
+    *edited_transform = world.get::<Transform>(item.entity).copied();
     *edited_camera = world.get::<Camera>(item.entity).copied();
     *edited_physics = world.get::<PhysicsBody>(item.entity).cloned();
     *edited_rigid_body = world.get::<RigidBody>(item.entity).copied();
@@ -846,6 +891,32 @@ mod tests {
                 (second_root, 0)
             ]
         );
+    }
+
+    #[test]
+    fn the_tree_is_rebuilt_only_when_a_name_parent_or_entity_changes() {
+        let mut world = World::new();
+        let root = world.spawn(Name("Root".into())).id();
+        let child = world
+            .spawn((Name("Child".into()), Transform::default()))
+            .id();
+        let first = collect_entities(&mut world);
+
+        world.get_mut::<Transform>(child).unwrap().position[0] = 3.0;
+        let moved = collect_entities(&mut world);
+        assert!(Arc::ptr_eq(&first, &moved), "a move keeps the cached tree");
+
+        world.entity_mut(child).insert(Parent(root));
+        let reparented = collect_entities(&mut world);
+        assert!(!Arc::ptr_eq(&moved, &reparented));
+        assert_eq!(reparented[1].depth, 1);
+
+        world.get_mut::<Name>(child).unwrap().0 = "Arm".into();
+        let renamed = collect_entities(&mut world);
+        assert_eq!(renamed[1].name, "Arm");
+
+        world.despawn(child);
+        assert_eq!(collect_entities(&mut world).len(), 1);
     }
 
     #[test]

@@ -203,6 +203,8 @@ pub struct Assets<T> {
     /// Paths whose hot reload published a new value, drained by
     /// `take_reloaded`.
     reloaded: Vec<PathBuf>,
+    /// Slots holding a value, kept so `len` does not scan.
+    loaded: usize,
 }
 
 type FinishedLoads<T> = Vec<(AssetKey, Result<T, AssetError>)>;
@@ -217,6 +219,7 @@ impl<T> Default for Assets<T> {
             finished: Arc::default(),
             reload_failures: Vec::new(),
             reloaded: Vec::new(),
+            loaded: 0,
         }
     }
 }
@@ -337,6 +340,7 @@ impl<T> Assets<T> {
         slot.state = LoadState::Loaded;
         // A hot reload still in flight must not publish into the freed slot.
         slot.reloading = false;
+        self.loaded -= usize::from(value.is_some());
         if let Some(path) = path {
             self.paths.remove(&path);
         }
@@ -367,7 +371,9 @@ impl<T> Assets<T> {
             let reloading = std::mem::take(&mut slot.reloading);
             match result {
                 Ok(value) => {
-                    slot.value = Some(value);
+                    if slot.value.replace(value).is_none() {
+                        self.loaded += 1;
+                    }
                     slot.state = LoadState::Loaded;
                     if reloading {
                         self.reloaded.extend(slot.path.clone());
@@ -446,10 +452,7 @@ impl<T> Assets<T> {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|slot| slot.value.is_some())
-            .count()
+        self.loaded
     }
 
     #[must_use]
@@ -492,6 +495,7 @@ impl<T> Assets<T> {
         state: LoadState,
     ) -> Handle<T> {
         let modified = path.as_deref().and_then(file_modified);
+        self.loaded += usize::from(value.is_some());
         let handle = if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.generation += 1;
@@ -3622,6 +3626,7 @@ mod tests {
             assets.poll_loads();
             std::thread::yield_now();
         }
+        assert_eq!(assets.len(), 1);
         let (sender, receiver) = std::sync::mpsc::channel::<()>();
         assets
             .reload_async(handle, move |_| {
@@ -3674,6 +3679,7 @@ mod tests {
         let mut server = AssetServer::default();
         let handle = server.load_mesh(&path).unwrap();
         let first_revision = server.meshes.revision(handle).unwrap();
+        let meshes = server.meshes.len();
         assert_eq!(
             server.reload_changed(),
             0,
@@ -3690,6 +3696,7 @@ mod tests {
         settle(&mut server);
         assert_eq!(server.meshes.get(handle).unwrap().indices.len(), 6);
         assert!(server.meshes.revision(handle).unwrap() > first_revision);
+        assert_eq!(server.meshes.len(), meshes, "a reload replaces, not adds");
         assert_eq!(server.take_reloaded().len(), 1);
 
         write(b"not a mesh".to_vec(), 3_000);
@@ -3718,6 +3725,7 @@ mod tests {
             .unwrap();
         assert_eq!(assets.load_state(loaded), Some(&LoadState::Loading));
         assert!(!assets.contains(loaded));
+        assert_eq!(assets.len(), 0, "a loading asset is not counted");
         assert_eq!(
             assets.load_async("async/./ok.bin", |_| Ok(99)).unwrap(),
             loaded,
@@ -3760,6 +3768,7 @@ mod tests {
         assert_ne!(retried, failed, "a failed path can be retried");
         poll_until_settled(&mut assets, &[retried]);
         assert_eq!(assets.get(retried), Some(&3));
+        assert_eq!(assets.len(), 2);
     }
 
     #[test]

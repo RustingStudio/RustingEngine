@@ -762,8 +762,9 @@ pub enum SceneHandle {
     /// A fog height square: `main` for the one at `height`, else the
     /// falloff square. `anchor` is the grabbed point on its edge.
     FogHeight { main: bool, anchor: [f32; 3] },
-    /// A reflection probe box face on world `axis` (0 = X).
-    ProbeFace { axis: usize },
+    /// A reflection probe box face on world `axis` (0 = X), on the
+    /// `positive` or negative side of the probe.
+    ProbeFace { axis: usize, positive: bool },
     /// A `RenderBounds` handle from `render_bounds_handles`: a box face
     /// or a point on the sphere.
     BoundsFace { index: usize },

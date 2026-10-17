@@ -1082,9 +1082,13 @@ pub fn camera_to_object(world: &mut World) {
     else {
         return;
     };
-    let Some(global) = world.get::<GlobalTransform>(selected).copied() else {
+    let Some(global) = world.get::<GlobalTransform>(selected) else {
         return;
     };
+    let matrix = super::picking::shown_matrix(
+        global,
+        world.get::<crate::runtime::GpuStateMirror>(selected),
+    );
 
     let bounds =
         world
@@ -1093,7 +1097,7 @@ pub fn camera_to_object(world: &mut World) {
             .and_then(|renderer| {
                 world.resource::<AssetServer>().mesh_bounds(renderer.mesh)
             });
-    let (target, radius) = world_bounds(global.matrix, bounds);
+    let (target, radius) = world_bounds(matrix, bounds);
     frame_sphere(world, camera_entity, target, radius);
 }
 
@@ -1107,17 +1111,18 @@ pub fn camera_to_all(world: &mut World) {
         bevy_ecs::entity::Entity,
         &GlobalTransform,
         &MeshRenderer,
+        Option<&crate::runtime::GpuStateMirror>,
     )>();
     let spheres: Vec<_> = query
         .iter(world)
-        .filter(|(entity, _, _)| {
+        .filter(|(entity, ..)| {
             *entity != camera_entity
                 && crate::runtime::visible_in_hierarchy(world, *entity)
         })
-        .map(|(_, global, renderer)| {
+        .map(|(_, global, renderer, mirror)| {
             let bounds =
                 world.resource::<AssetServer>().mesh_bounds(renderer.mesh);
-            world_bounds(global.matrix, bounds)
+            world_bounds(super::picking::shown_matrix(global, mirror), bounds)
         })
         .collect();
     let Some(&first) = spheres.first() else {
@@ -2059,10 +2064,24 @@ mod tests {
 
         camera_to_object(&mut world);
 
-        let camera = world.get::<Transform>(camera).unwrap();
-        assert_eq!(camera.position[0], 10.0);
-        assert_eq!(camera.position[1], 2.0);
-        assert!(camera.position[2] > -3.0);
+        let camera_pose = world.get::<Transform>(camera).unwrap();
+        assert_eq!(camera_pose.position[0], 10.0);
+        assert_eq!(camera_pose.position[1], 2.0);
+        assert!(camera_pose.position[2] > -3.0);
+
+        // A GPU body is framed at its simulated pose during Play.
+        world
+            .entity_mut(selected)
+            .insert(crate::runtime::GpuStateMirror {
+                tick: 1,
+                transform: Transform::new([-4.0, 1.0, -3.0]),
+                linear_velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                custom_values: None,
+            });
+        camera_to_object(&mut world);
+        let camera_pose = world.get::<Transform>(camera).unwrap();
+        assert_eq!(camera_pose.position[..2], [-4.0, 1.0]);
     }
 
     #[test]

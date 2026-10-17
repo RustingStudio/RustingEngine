@@ -272,29 +272,24 @@ Items the audit found but left open, with the reason for each.
 - Partial instance-buffer uploads. They need one instance buffer per frame
   in flight plus dirty tracking. The unused `dirty_ranges` code was removed.
 - Reuse scratch `Vec`s in extraction, and avoid cloning blended instances
-  before sorting. Minor cost.
+  before sorting. Minor cost: one small allocation per frame, so it was
+  left out on 2026-10-17.
 - Sweep file-backed meshes and textures after a scene `Replace` load. Ten
   call sites load with `Replace`, and game code can hold path-loaded handles
   without `retain`, so an automatic sweep could free live assets. It needs
   handle ownership first.
-- Make `Assets::len()` O(1) and move the hot-reload file scan to a worker.
-  Both scans are small today.
-- Remove the legacy engine's double fence wait. Removing it creates a
-  write-after-read hazard on the indirect and physics buffers against the
-  previous frame's draw. Check on real hardware with validation layers.
-- Rewrite the legacy camera sign convention and remove `camera_rotate`. Needs
-  visual checks. Only the `cgmath` removal was done.
-- Replace the remaining `unwrap` calls in the legacy engine with errors.
-- Enable device features at device creation instead of assuming them.
-- Cache the Hierarchy tree and rebuild it only on change detection.
+- Move the hot-reload file scan to a worker. The scan is small today.
+  (`Assets::len()` is O(1) since 2026-10-17.)
+- The legacy renderer (double fence wait, its camera sign convention, its
+  `unwrap` calls) was removed in v1.4.0; `Engine` now runs on the ECS
+  runtime. Its dead leftovers `src/rendering/camera.rs` (`camera_rotate`)
+  and `src/input/mod.rs` (`InputState`) were deleted on 2026-10-17.
 - Check the resource-state hazard with validation layers on real hardware.
-- A reflection probe's face handles resize its box symmetrically. Add
-  Ctrl-drag to move one face only (it shifts the probe's position too).
-- Use the GPU pose in the editor during Play. Bodies with
-  `PhysicsSyncMode::SelectedState` or `FullState` get a `GpuStateMirror`,
-  but picking, focus, the gizmo, and Save still read the authored
-  `Transform`. Picking and focus should prefer the mirror when present; a
-  "Keep simulated pose" action should copy it into `Transform` through undo.
+- A "Keep simulated pose" action during Play: copy a GPU body's
+  `GpuStateMirror` into its `Transform` through undo. Play restores the
+  authored scene on Stop, so the pose has to be applied after that reload.
+  The gizmo during Play still edits the authored `Transform`. (Picking and
+  focus use the mirror since 2026-10-17.)
 
 ### Outside scene edits
 

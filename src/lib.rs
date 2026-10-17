@@ -29,7 +29,6 @@ pub mod engine;
 pub mod foliage_bake;
 pub mod fontgen;
 pub mod geometry;
-pub mod input;
 pub mod meshgen;
 pub mod mods;
 pub mod net;

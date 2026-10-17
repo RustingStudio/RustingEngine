@@ -1425,8 +1425,10 @@ pub fn draw_editor_view(world: &mut World, context: &Context) {
             state.scene_handle.filter(|handle| handle.0 == entity)
         {
             if let Some(point) = scene_drag_left_position {
+                // Ctrl moves one reflection probe face instead of both.
+                let one_face = context.input(|input| input.modifiers.ctrl);
                 state.scene_dirty |= drag_scene_handle(
-                    world, camera, entity, handle, point, viewport,
+                    world, camera, entity, handle, point, viewport, one_face,
                 );
             }
             scene_click_position = None;

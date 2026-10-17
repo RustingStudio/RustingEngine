@@ -10,7 +10,9 @@ use egui::{Pos2, Rect};
 use nalgebra::{Matrix4, Orthographic3, Perspective3, Vector3, Vector4};
 
 use crate::assets::AssetServer;
-use crate::runtime::{Camera, GlobalTransform, MeshRenderer, Projection};
+use crate::runtime::{
+    Camera, GlobalTransform, GpuStateMirror, MeshRenderer, Projection,
+};
 
 /// A world-space ray produced by one Scene View mouse click.
 #[derive(Clone, Copy, Debug)]
@@ -22,6 +24,16 @@ pub(super) struct Ray {
 /// Screen distance in points within which a click hits a camera or light
 /// wire shape.
 const SHAPE_PICK_RADIUS: f32 = 6.0;
+
+/// Where an object is drawn: a GPU body's read-back pose while the preview
+/// runs, else its `GlobalTransform`. The authored `Transform` of a GPU body
+/// keeps its spawn pose during Play.
+pub(super) fn shown_matrix(
+    global: &GlobalTransform,
+    mirror: Option<&GpuStateMirror>,
+) -> [[f32; 4]; 4] {
+    mirror.map_or(global.matrix, |mirror| mirror.transform.to_matrix())
+}
 
 /// Finds the nearest renderable mesh, camera, or light under a Scene View
 /// click. Cameras and lights are hit by clicking near their wire shape.
@@ -38,8 +50,12 @@ pub(super) fn pick_entity(
     // Collect ECS references first. This ends the mutable query borrow before
     // looking up meshes in AssetServer.
     let candidates = {
-        let mut query =
-            world.query::<(Entity, &MeshRenderer, &GlobalTransform)>();
+        let mut query = world.query::<(
+            Entity,
+            &MeshRenderer,
+            &GlobalTransform,
+            Option<&GpuStateMirror>,
+        )>();
         query
             .iter(world)
             // Hidden objects cannot be clicked; select them in the Hierarchy.
@@ -49,7 +65,10 @@ pub(super) fn pick_entity(
                         .get::<crate::runtime::FluidParticle>(*entity)
                         .is_none()
             })
-            .map(|(entity, mesh, transform)| (entity, mesh.mesh, *transform))
+            .map(|(entity, mesh, transform, mirror)| {
+                let matrix = shown_matrix(transform, mirror);
+                (entity, mesh.mesh, GlobalTransform { matrix })
+            })
             .collect::<Vec<_>>()
     };
     let shape_hits = |shapes: Vec<(Entity, Vec<[[f32; 3]; 2]>)>| {
@@ -227,9 +246,15 @@ pub(super) fn point_handles(
     let mut handles = Vec::new();
     if let Some(probe) = world.get::<crate::runtime::ReflectionProbe>(entity) {
         let center = transform_point(matrix, [0.0; 3]);
-        handles.extend(probe_face_centers(center, probe.extents).map(
-            |(axis, face)| (super::SceneHandle::ProbeFace { axis }, face),
-        ));
+        handles.extend(
+            probe_face_centers(center, probe.extents)
+                .into_iter()
+                .enumerate()
+                .map(|(index, (axis, face))| {
+                    let positive = index % 2 == 1;
+                    (super::SceneHandle::ProbeFace { axis, positive }, face)
+                }),
+        );
     }
     if let Some(&bounds) = world.get::<crate::runtime::RenderBounds>(entity) {
         handles.extend(
@@ -278,7 +303,8 @@ pub(super) fn grab_scene_handle(
 }
 
 /// Applies a Scene View handle drag to the field it edits. Returns true
-/// when the field changed.
+/// when the field changed. With `one_face`, a reflection probe face moves
+/// alone: the opposite face stays put and the probe shifts to stay centered.
 pub(super) fn drag_scene_handle(
     world: &mut World,
     camera_entity: Entity,
@@ -286,6 +312,7 @@ pub(super) fn drag_scene_handle(
     handle: super::SceneHandle,
     point: Pos2,
     viewport: Rect,
+    one_face: bool,
 ) -> bool {
     match handle {
         super::SceneHandle::FogHeight { main, anchor } => {
@@ -306,7 +333,7 @@ pub(super) fn drag_scene_handle(
             }
             true
         }
-        super::SceneHandle::ProbeFace { axis } => {
+        super::SceneHandle::ProbeFace { axis, positive } => {
             let Some(center) = world
                 .get::<GlobalTransform>(entity)
                 .map(|transform| transform.matrix[3])
@@ -328,8 +355,29 @@ pub(super) fn drag_scene_handle(
             else {
                 return false;
             };
-            // The box stays centered on the probe, so both faces move.
-            probe.extents[axis] = along.abs().max(0.05);
+            if !one_face {
+                // The box stays centered on the probe, so both faces move.
+                probe.extents[axis] = along.abs().max(0.05);
+                return true;
+            }
+            let opposite = if positive {
+                -probe.extents[axis]
+            } else {
+                probe.extents[axis]
+            };
+            // The dragged face stays at least 0.1 m past the opposite one.
+            let face = if positive {
+                along.max(opposite + 0.1)
+            } else {
+                along.min(opposite - 0.1)
+            };
+            probe.extents[axis] = (face - opposite).abs() * 0.5;
+            shift_along_world_axis(
+                world,
+                entity,
+                axis,
+                (face + opposite) * 0.5,
+            );
             true
         }
         super::SceneHandle::BoundsFace { index } => {
@@ -375,6 +423,31 @@ pub(super) fn drag_scene_handle(
             world.entity_mut(entity).insert(moved);
             true
         }
+    }
+}
+
+/// Moves `entity` by `distance` along world `axis`, writing the move into
+/// its parent-relative `Transform` and its `GlobalTransform`, so the next
+/// drag frame starts from the moved center.
+fn shift_along_world_axis(
+    world: &mut World,
+    entity: Entity,
+    axis: usize,
+    distance: f32,
+) {
+    let delta = Vector3::ith(axis, distance);
+    let local = world
+        .get::<crate::runtime::Parent>(entity)
+        .and_then(|parent| world.get::<GlobalTransform>(parent.0))
+        .and_then(|parent| Matrix4::from(parent.matrix).try_inverse())
+        .map_or(delta, |inverse| inverse.transform_vector(&delta));
+    if let Some(mut transform) = world.get_mut::<crate::Transform>(entity) {
+        for (position, step) in transform.position.iter_mut().zip(&local) {
+            *position += step;
+        }
+    }
+    if let Some(mut global) = world.get_mut::<GlobalTransform>(entity) {
+        global.matrix[3][axis] += distance;
     }
 }
 
@@ -669,6 +742,26 @@ mod tests {
             .insert(crate::runtime::Visibility { visible: false });
         let click = screen(world, [0.0, 0.25, -5.0]);
         assert_eq!(pick_entity(world, editor_camera, click, viewport), None);
+
+        // During Play a GPU body is drawn at its read-back pose, so clicks
+        // find it there and not at its authored place.
+        world
+            .entity_mut(wall)
+            .remove::<crate::runtime::Visibility>()
+            .insert(GpuStateMirror {
+                tick: 1,
+                transform: crate::Transform::new([6.0, 0.0, -10.0]),
+                linear_velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                custom_values: None,
+            });
+        let click = screen(world, [6.0, 0.0, -10.0]);
+        assert_eq!(
+            pick_entity(world, editor_camera, click, viewport),
+            Some(wall)
+        );
+        let click = screen(world, [0.0, 0.25, -5.0]);
+        assert_eq!(pick_entity(world, editor_camera, click, viewport), None);
     }
 
     #[test]
@@ -750,6 +843,10 @@ mod tests {
         let probe = world
             .spawn((
                 ReflectionProbe::default(),
+                crate::Transform {
+                    position: [0.0, 0.0, -20.0],
+                    ..Default::default()
+                },
                 GlobalTransform {
                     matrix: Matrix4::new_translation(&Vector3::new(
                         0.0, 0.0, -20.0,
@@ -769,7 +866,10 @@ mod tests {
         let face = screen(&world, [5.0, 0.0, -20.0]);
         assert!(matches!(
             grab_scene_handle(&world, editor_camera, probe, face, viewport),
-            Some(SceneHandle::ProbeFace { axis: 0 })
+            Some(SceneHandle::ProbeFace {
+                axis: 0,
+                positive: true
+            })
         ));
         let between = screen(&world, [2.5, 2.5, -20.0]);
         assert_eq!(
@@ -781,13 +881,38 @@ mod tests {
             &mut world,
             editor_camera,
             probe,
-            SceneHandle::ProbeFace { axis: 0 },
+            SceneHandle::ProbeFace {
+                axis: 0,
+                positive: true,
+            },
             point,
             viewport,
+            false,
         ));
         let extents = world.get::<ReflectionProbe>(probe).unwrap().extents;
         assert!((extents[0] - 7.0).abs() < 1.0e-3, "{extents:?}");
         assert_eq!(extents[1..], [5.0, 5.0]);
+        // Ctrl drags the -X face alone from -7 to -9: the +X face stays at
+        // 7, so the box is 16 m wide and the probe moves 1 m to -X.
+        let point = screen(&world, [-9.0, 0.0, -20.0]);
+        assert!(drag_scene_handle(
+            &mut world,
+            editor_camera,
+            probe,
+            SceneHandle::ProbeFace {
+                axis: 0,
+                positive: false,
+            },
+            point,
+            viewport,
+            true,
+        ));
+        let extents = world.get::<ReflectionProbe>(probe).unwrap().extents;
+        assert!((extents[0] - 8.0).abs() < 1.0e-3, "{extents:?}");
+        let moved = world.get::<crate::Transform>(probe).unwrap().position;
+        assert!((moved[0] + 1.0).abs() < 1.0e-3, "{moved:?}");
+        let center = world.get::<GlobalTransform>(probe).unwrap().matrix[3];
+        assert!((center[0] + 1.0).abs() < 1.0e-3, "{center:?}");
         // Dragging the falloff square to 5 m above `height` thins the fog
         // by 1/e over 5 m.
         let fog = world.spawn(Fog::default()).id();
@@ -802,6 +927,7 @@ mod tests {
             },
             point,
             viewport,
+            false,
         ));
         let falloff = world.get::<Fog>(fog).unwrap().height_falloff;
         assert!((falloff - 0.2).abs() < 1.0e-3, "{falloff}");
@@ -868,6 +994,7 @@ mod tests {
             handle.unwrap(),
             point,
             viewport,
+            false,
         ));
         let RenderBounds::Aabb { min, max } =
             *world.get::<RenderBounds>(object).unwrap()
