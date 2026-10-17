@@ -703,8 +703,14 @@ mod tests {
             .any(|prefix| {
                 literal.starts_with(prefix) && literal != "RUST_BUILD_ERROR"
             })
-            || ["GRID_PASS", "OVERSIZED_PASS", "D32_SFLOAT", "TEXCOORD_0"]
-                .contains(&literal)
+            || [
+                "GRID_PASS",
+                "OVERSIZED_PASS",
+                "OVERSIZED_REDUCE",
+                "D32_SFLOAT",
+                "TEXCOORD_0",
+            ]
+            .contains(&literal)
     }
 
     fn scan(folder: &Path, found: &mut BTreeSet<String>) {

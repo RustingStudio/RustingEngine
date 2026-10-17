@@ -1220,7 +1220,7 @@ from sweep 1 (Eco 13 draws, 142,768 triangles; High 23 draws).
   - Blocked: the gate's -30% is not met; three attempts gave at most -28%.
     No stash: the -28% change is committed.
 
-- [ ] **P3 One workgroup per oversized body serialises its tests.**
+- [x] **P3 One workgroup per oversized body serialises its tests.**
   - The problem: `OVERSIZED_PASS` (`physics_contacts.comp`) gives each
     oversized body one 256-thread workgroup, which tests every body in the
     scene, every contact round.
@@ -1233,6 +1233,24 @@ from sweep 1 (Eco 13 draws, 142,768 triangles; High 23 draws).
     atomics).
   - Gate: `oversized` at 100K falls at least 50%; the bit-identical physics
     guards pass unchanged.
+  - Done: `OVERSIZED_PASS` splits each oversized body's tests over up to
+    `OVERSIZED_PARTS` (64) workgroups, each writing its max/min/or result
+    to its own slot of a new parts buffer (binding 16); `OVERSIZED_REDUCE`,
+    a fourth pass on the same indirect count, combines one body's parts in
+    a shared-memory tree and writes the body. Max, min and or are order-free,
+    so the result matches one workgroup testing every body. Reading the
+    parts buffer's length in the contact pass crashed the NVIDIA 615 SPIR-V
+    compiler at pipeline creation, so `parts_per_body` derives the slot
+    count from `pc.body_count` instead.
+  - Evidence: physics_bench falling 100000, 45 s, 3 alternating pairs
+    (`target/perf-loop/p3-{d,p3}-{1,2,3}.out`): `oversized` 27.57 to
+    2.85 ms per frame (-90%), Physics 180.14 to 142.27 ms (-21%); `oversized
+    32`, hash collisions 88939712 and fallback tests 6400032 unchanged. The
+    oversized-pebble GPU test now counts `4 * CONTACT_ROUNDS + 2` dispatches
+    and still matches bit for bit on a second run; full check passed (2687
+    passed, 0 failed), bit-identical guards unchanged. Earlier `oversized`
+    medians of exactly 32.0 ms were the measuring script also matching the
+    `oversized 32` counter; fixed.
 
 ### Sweep 3 (2026-10-17, after M2k-M2n and M3a)
 
@@ -1353,3 +1371,4 @@ pays nothing.
 - 2026-10-17 02:35 P1 done (GPU-cull counters: a zero wait on the signaled fence releases the readback; 10K perf lines 16/18 `triangles 0` to 0/20), commit follows dcaf617; next P2.
 - 2026-10-17 03:40 P2 in part (contact pass skips other-cell slot entries before loading them: `contacts` at 100K 223.67 to 161.16 ms, -28%); blocked on the 30% gate after 3 attempts; commit follows b962a7a; next sweep 4.
 - 2026-10-17 04:20 Discovery sweep 4 (benchmarks, Nsight on 100K falling, audit of E1-E21): every hot spot maps to N1-N4, N6, N7 or R13; no new P item; next P3.
+- 2026-10-17 05:05 P3 done (oversized bodies split over up to 64 workgroups plus a reduce pass: `oversized` at 100K 27.57 to 2.85 ms, -90%); full check passed; commit follows 6a93768; next M3b.
