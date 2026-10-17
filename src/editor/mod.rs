@@ -1478,7 +1478,7 @@ impl EditorBuildState {
                 BuildRequest::Export { .. } => Some(GameBuildProfile::Release),
                 BuildRequest::Check => None,
             };
-            let mut cargo = std::process::Command::new("cargo");
+            let mut cargo = crate::project::cargo_command();
             cargo.arg(command);
             if let Some(flag) = profile.and_then(GameBuildProfile::cargo_flag) {
                 cargo.arg(flag);
@@ -1813,7 +1813,7 @@ fn run_native_game(
     )));
     // On Unix `cargo run` replaces itself with the game, so Stop kills the
     // game; on Windows Cargo's job object takes the game down with it.
-    let mut cargo = std::process::Command::new("cargo");
+    let mut cargo = crate::project::cargo_command();
     cargo.arg("run");
     if let Some(flag) = profile.cargo_flag() {
         cargo.arg(flag);

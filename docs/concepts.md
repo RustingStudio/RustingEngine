@@ -182,19 +182,22 @@ Ryzen 5 7600X, 2026-10-07): a type error is reported in 0.9 s and the
 fixed build is green in 2.1 s.
 
 The first build of a project compiles the engine and takes about 2
-minutes, and every project keeps its own multi-gigabyte `target/`. To
-build the engine once for all your games, point them at one shared
-target directory:
+minutes. `rusting check`, `run`, `test`, `export` and the editor keep
+Cargo's intermediate files in one shared build folder per engine version,
+`~/.cache/rusting/build-<version>` (under `$XDG_CACHE_HOME` when it is
+set, `%LOCALAPPDATA%` on Windows; with none of these, each project builds
+in its own `target/`). Every project after the first reuses
+that engine build: a second new project's first `rusting run` took 1.9 s
+instead of 118-132 s, and its `target/` holds 46 MB instead of 1.9 GB.
+The game's binary still goes to the project's own `target/`, so games
+with the same package name do not overwrite each other. Games that pick
+different engine features still compile their own copy of the engine
+once. Delete old `build-<version>` folders after upgrading the engine.
 
-```sh
-export CARGO_TARGET_DIR=~/.cache/rusting-target
-```
-
-With it, a second project's first `rusting check` took 3.1 s instead of
-122 s. Games that pick different engine features (for example
-`default-features = false`) still compile their own copy of the engine
-once. Each game needs its own package name, or their binaries overwrite
-each other. `rusting export` finds the binary in the shared directory.
+To use your own folder instead, set `CARGO_TARGET_DIR` (one shared
+target directory for everything) or `CARGO_BUILD_BUILD_DIR` (intermediate
+files only); the engine then leaves the choice to Cargo. Plain `cargo
+build` in a game folder does not use the shared build folder.
 
 ## Data assets
 

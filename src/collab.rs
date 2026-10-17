@@ -262,18 +262,29 @@ pub fn scene_path(root: &Path, scene: &str) -> Result<PathBuf, String> {
 /// (an address or room code).
 #[must_use]
 pub fn mirror_root(key: &str) -> PathBuf {
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| Path::new(&home).join(".cache"))
-        })
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .unwrap_or_else(std::env::temp_dir);
     let key: String = key
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    cache.join("rusting").join("collab").join(key)
+    cache_root()
+        .unwrap_or_else(|| std::env::temp_dir().join("rusting"))
+        .join("collab")
+        .join(key)
+}
+
+/// The engine's folder in the user's own cache directory, or `None` when
+/// the environment names none (never a shared temporary folder).
+#[must_use]
+pub fn cache_root() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| Path::new(&home).join(".cache"))
+        })
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .filter(|path| path.is_absolute())
+        .map(|cache| cache.join("rusting"))
 }
 
 /// What a peer is looking at.
