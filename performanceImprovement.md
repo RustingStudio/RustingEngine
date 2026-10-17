@@ -1294,6 +1294,37 @@ of `post_effects.rs` found only `Arc` clones.
     3); golden images unchanged.
   - P5 Done: the cluster loop in `scene.frag` now `continue`s when the range fade and cone leave the attenuation at 0, before the cookie, the shadow test and Cook-Torrance. The skipped term was finite times 0, so no pixel changes. `render_bench eco --lights 256 --repeat 3`, with another engine (`strata`) on the GPU (88-100% busy) in every set, so runs alternated before and after: before (`target/perf-loop/p5-before{,2,3}.*`) Scene 7.76, 4.99 and 5.17 ms, median 5.17; after (`p5-after{,2}.*`) Scene 3.68 and 3.67 ms: -29%, gate met. Frame median 8.03 to 7.46-7.85 ms within the contention noise. No new test: the change is a shader early-out whose output is unchanged, which the golden-image gpu-tests guard; timing needs real hardware. Spots tested by cone bounds when building clusters stay open as a later step. Full check passed (2686 tests, golden images unchanged).
 
+### Sweep 4 (2026-10-17, after P5, P4a, P4b, P1 and P2)
+
+Benchmarks in `target/perf-loop/sweep4/`, with another engine's job
+(`gpu_model`) on the GPU, so times are rough. Counters match sweep 3 (Eco 13
+draws, High 23, bears 241). Eco frame mean 3.49 ms, CPU 0.55 ms; High 4.91
+ms, CPU 0.70 ms; Eco 50K bears 13.3 ms, CPU 4.45 ms (every CPU phase is
+about 20% above sweep 3, including phases no item touched, so the host was
+loaded); `--screens 6 --bears 5000 --bear-updates 500`: main upload 919.7 to
+44.6 MB over the run and `screens` 3.39 to 2.48 ms (P4b). 100K falling:
+`contacts` 154.5 ms, `Physics` 191-194 ms, CPU fixed 2.23-2.26 ms per tick,
+extract 4.80 ms a frame. physics_suite matches sweep 3.
+
+Nsight on 100K falling (frame-pointer build, main thread; its CPU side had
+no profile before). The first 12.1 s of the 30.8 s run is the spawn, where
+`spawn_renderable` holds 80% and `find_named_entity` 18% self (N1). The
+4025 samples after it map to existing items, so no new P item:
+
+| % | Function | Item |
+|---|---|---|
+| 28.6 | `stream_gpu_bodies` collects and sorts every body with no budget | N3 |
+| 26.1 | `step_soft_bodies` collects a collider for every body with nothing to step | N2 |
+| 18.7 | `extract_render_world` | R13 |
+| 11.6 | `gather_bodies` mirrors every GPU body | N4 |
+| 5.3 | `render_screens` clones `PreparedGpuPhysics` with no screens | N6 |
+| 4.4 | `update_skins` with no skins | N7 |
+
+The grep audit read the E1-E21 features (water, wetness, lens droplets,
+clouds, particle blockers, viewmodels, wind), which no round covered: each
+is gated on its component or a non-zero setting, so a scene without them
+pays nothing.
+
 ## Loop log
 
 - 2026-10-16 18:40 M2a done (baseline compare, JSON stdout, driver drift warnings); full check passed; next M2b.
@@ -1321,3 +1352,4 @@ of `post_effects.rs` found only `Arc` clones.
 - 2026-10-17 02:05 P4b done (feeds share the moved-instance upload: feed upload 7.75 to 2.13 MB a frame, `screens` 3.07 to 2.71 ms); P4 blocked on the 25% gate (owner decision on shared shadows); commit follows c984bb5; next P1.
 - 2026-10-17 02:35 P1 done (GPU-cull counters: a zero wait on the signaled fence releases the readback; 10K perf lines 16/18 `triangles 0` to 0/20), commit follows dcaf617; next P2.
 - 2026-10-17 03:40 P2 in part (contact pass skips other-cell slot entries before loading them: `contacts` at 100K 223.67 to 161.16 ms, -28%); blocked on the 30% gate after 3 attempts; commit follows b962a7a; next sweep 4.
+- 2026-10-17 04:20 Discovery sweep 4 (benchmarks, Nsight on 100K falling, audit of E1-E21): every hot spot maps to N1-N4, N6, N7 or R13; no new P item; next P3.
