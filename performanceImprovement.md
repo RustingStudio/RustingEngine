@@ -1545,6 +1545,44 @@ test code) found no per-frame allocation or scan.
   - Gate: `scene inspect --summary` at 50K under 0.4 s, with the same
     output (`scene_version` still reports an old scene's version).
 
+### Sweep 7 (2026-10-17, after T13, T9, T8a, X4 and U10a)
+
+Benchmarks in `target/perf-loop/sweep7/`. `strata` was on the GPU for the
+render runs. Counters match sweep 6: Eco 13 draws, High 23, bears 241, and
+equal upload bytes. Eco frame mean 3.47 ms, CPU 0.55 ms; High 4.84 ms, CPU
+0.65 ms; Eco 50K bears 11.8 ms, CPU 3.45 ms. 100K falling: `contacts`
+122.9-123.1 ms, CPU fixed 2.29-2.31 ms per tick, extract 4.8 ms a frame.
+`physics_bench` does not exit by itself, so it was stopped after 3 reports;
+later sweeps should run it under `timeout`. The physics_suite step times are
+within noise of sweep 6. `fracture_drop` read 1.32 ms once (0.91 ms in
+sweep 6), but three reruns gave 0.91, 0.90 and 1.61 ms, and sweeps 1-6
+read 0.90-1.02 ms, so it jumps between runs and has not regressed. No frame
+code changed since sweep 6 apart from the asset pool (X4) and the audio
+first play (U10a), so the Nsight hot spots of sweep 5 stand. This sweep
+audited hot reload and audio, which no round had covered.
+
+- [ ] **P11 The hot reload scan stats every watched file on the main
+  thread, in shipped games too.**
+  - The problem: `poll_asset_loads` (`assets/mod.rs`, after
+    `HOT_RELOAD_SCAN_INTERVAL`) runs in every game, every 500 ms. It calls
+    `reload_changed`, and through it `Assets::changed` (`:394`) for meshes,
+    textures and every data asset type. That runs one `std::fs::metadata` per
+    loaded path-backed asset on the main thread. A packed game has no loose
+    files to watch, so every stat fails, and it still pays for them.
+  - Evidence: a stat of a cached file costs about 1.3 µs (5000 stats in
+    6.5-7.2 ms, measured from Python, which adds a little of its own). A
+    game with 1000 assets therefore spends about 1.3 ms of one frame in
+    every 30 (60 fps) on the scan, 8% of a 16.6 ms frame. At 5000 assets
+    it is about 6.5 ms.
+  - Fix: skip the scan for assets that came from a pack (or when no loose
+    asset folder exists). Otherwise take the stats off the main thread:
+    hand the watched paths to the asset pool, which returns the changed
+    ones for the next `poll_asset_loads`.
+  - Gate: the frame that runs the scan at 2000 loaded textures costs under
+    0.1 ms more than the frames between, and the existing hot reload tests
+    pass (`changed_files_reload_on_workers_and_failures_keep_last_value`,
+    `changed_data_files_reload_into_a_running_game`).
+
 ## Loop log
 
 - 2026-10-16 18:40 M2a done (baseline compare, JSON stdout, driver drift warnings); full check passed; next M2b.
@@ -1590,3 +1628,4 @@ test code) found no per-frame allocation or scan.
 - 12:58 T8 split into T8a-T8c; T8a done (cook skipped on an unchanged project: cook 140 to 1 ms, warm `run --ticks 1` 462 to 312 ms at 10K entities); T8b blocked (owner decision, CLI output change), T8c blocked (120 ms cargo no-op, would redo Cargo's freshness check); full check passed (2725 tests); 3 items since sweep 6; next X4.
 - 13:45 X4 done (asset loads on their own 2-4 thread pool: tick p99 during 50 texture loads 108.5 to 3.0 ms); full check passed (2727 tests); 4 items since sweep 6; next U10.
 - 14:10 U10 split into U10a-U10c; U10a done (first play of a 60 s clip streams while the asset pool decodes it: 33.9 to 0.25 ms MP3, 33.2 to 1.2 ms Vorbis); U10b and U10c blocked (gain under the noise); full check passed (2729 tests); 5 items since sweep 6; next discovery sweep 7.
+- 15:30 Discovery sweep 7 (benchmarks, plus an audit of hot reload and audio): counters match sweep 6, times within noise (`fracture_drop` jumps 0.90-1.61 ms between runs); added P11 (hot reload stats every watched file on the main thread every 500 ms, about 1.3 ms at 1000 assets); next U6.
