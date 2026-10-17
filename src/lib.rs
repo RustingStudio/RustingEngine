@@ -1,3 +1,7 @@
+// The JSON schema catalog in `schema.rs` is one `json!` call deeper than
+// the default limit of 128.
+#![recursion_limit = "256"]
+
 // Recipe sources name the crate as a game does; this lets the engine's
 // tests compile them unchanged.
 extern crate self as rusting_engine;
@@ -51,11 +55,12 @@ pub mod texgen;
 pub mod text_texture;
 
 pub use assets::{
-    spawn_gltf_nodes, spawn_gltf_nodes_in_world, AlphaMode, AssetPlugin,
-    AssetServer, DataAsset, Handle, ImportedGltfLight, ImportedGltfNode,
-    ImportedGltfPrimitive, MaterialAsset, MaterialModel, MaterialSway,
-    MeshAsset, PrimitiveShape, SceneAsset, TextureAsset, TextureColorSpace,
-    TextureFilter, TextureSampler, TextureWrap, WaterShading,
+    generate_tangents, spawn_gltf_nodes, spawn_gltf_nodes_in_world, AlphaMode,
+    AssetPlugin, AssetServer, DataAsset, Handle, ImportedGltfLight,
+    ImportedGltfNode, ImportedGltfPrimitive, MaterialAsset, MaterialModel,
+    MaterialSway, MeshAsset, MeshVertex, PrimitiveShape, SceneAsset,
+    TextureAsset, TextureColorSpace, TextureFilter, TextureSampler,
+    TextureWrap, WaterShading,
 };
 /// For game code that saves settings or state as JSON.
 pub use bevy_ecs;
@@ -96,6 +101,7 @@ pub mod prelude {
         Stick, TweenProperty, WaypointGraph,
     };
     pub use crate::rusting_game;
+    pub use crate::{generate_tangents, Handle, MeshAsset, MeshVertex};
     pub use crate::{AlphaMode, MaterialAsset, MaterialModel, MaterialSway};
     pub use crate::{AssetServer, Transform};
     pub use crate::{TextureAsset, TextureColorSpace, TextureSampler};

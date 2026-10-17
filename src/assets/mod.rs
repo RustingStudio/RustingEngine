@@ -1045,11 +1045,18 @@ fn normalize_path(path: &Path) -> Result<PathBuf, AssetError> {
     Ok(normalized)
 }
 
+/// One corner of a [`MeshAsset`]. `Default` is a white vertex at the
+/// origin; set at least `position` and `normal`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshVertex {
+    /// In the entity's local space, metres.
     pub position: [f32; 3],
+    /// Unit length, pointing out of the front face.
     pub normal: [f32; 3],
+    /// Texture coordinate; `[0, 0]` is the image's top-left corner.
     pub uv: [f32; 2],
+    /// Only normal maps read it; `generate_tangents` fills it from the
+    /// UVs, and `w` is the bitangent's handedness.
     pub tangent: [f32; 4],
     /// Linear RGBA multiplied into the material's base color; white
     /// leaves the material as it is.
@@ -1094,9 +1101,15 @@ pub fn encode_mesh_file(mesh: &MeshAsset) -> bincode::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// A triangle mesh built by game code or cooked from a model:
+/// `GameScene::create_mesh` registers one and `GameScene::spawn_mesh`
+/// draws it. Each vertex's `color` multiplies the material's base color, so
+/// one white material can draw a mesh whose faces have their own colors.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeshAsset {
     pub vertices: Vec<MeshVertex>,
+    /// Three per triangle, counter-clockwise seen from the front; the back
+    /// face is not drawn. Each one must be below `vertices.len()`.
     pub indices: Vec<u32>,
 }
 

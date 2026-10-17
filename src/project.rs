@@ -887,7 +887,19 @@ pub fn create_project_from(
     name: &str,
     template: ProjectTemplate,
 ) -> Result<OpenProject, ProjectError> {
+    create_project_with_engine(parent, name, template, None)
+}
+
+/// [`create_project_from`] that builds against the engine checkout at
+/// `engine` instead of [`engine_dependency`]'s default.
+pub fn create_project_with_engine(
+    parent: &Path,
+    name: &str,
+    template: ProjectTemplate,
+    engine: Option<&Path>,
+) -> Result<OpenProject, ProjectError> {
     validate_project_name(name)?;
+    let (_, dependency) = engine_dependency(engine)?;
     if !parent.is_dir() {
         return Err(ProjectError::MissingParent(parent.to_owned()));
     }
@@ -898,10 +910,11 @@ pub fn create_project_from(
 
     // A temporary sibling keeps half-written projects out of the chosen path.
     let temporary = parent.join(format!(".rusting-project-{}", Uuid::new_v4()));
-    let result = write_project_template(&temporary, name.trim(), template)
-        .and_then(|()| {
-            std::fs::rename(&temporary, &root).map_err(ProjectError::from)
-        });
+    let result =
+        write_project_template(&temporary, name.trim(), template, &dependency)
+            .and_then(|()| {
+                std::fs::rename(&temporary, &root).map_err(ProjectError::from)
+            });
     if result.is_err() && temporary.exists() {
         // Cleanup is safe because the random folder was created by this call.
         let _ = std::fs::remove_dir_all(&temporary);
@@ -1045,28 +1058,58 @@ fn checked_project_path(
     Ok(root.join(relative))
 }
 
+/// Where a new game gets `rusting_engine` from, as a description for the
+/// user and as the keys of its Cargo dependency. `engine` names an engine
+/// checkout; without one it is the checkout this binary was built from, or
+/// the matching GitHub release when that folder is gone.
+pub fn engine_dependency(
+    engine: Option<&Path>,
+) -> Result<(String, String), ProjectError> {
+    let built_from = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = match engine {
+        Some(engine) => {
+            let manifest = engine.join("Cargo.toml");
+            if !manifest.is_file() {
+                return Err(ProjectError::MissingFile(manifest));
+            }
+            // Cargo reads a relative path from the game's folder, not ours.
+            Some(engine.canonicalize()?)
+        }
+        None => built_from
+            .join("Cargo.toml")
+            .is_file()
+            .then(|| built_from.to_owned()),
+    };
+    Ok(match source {
+        Some(source) => {
+            let shown = source.to_string_lossy().into_owned();
+            let path = shown.replace('\\', "\\\\");
+            (shown, format!("path = \"{path}\""))
+        }
+        None => {
+            // A downloaded editor has no source checkout beside its
+            // executable. Use the matching GitHub release tag.
+            let url = "https://github.com/GoingRusting/RustingEngine";
+            let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+            (
+                format!("{url} {tag}"),
+                format!("git = \"{url}\", tag = \"{tag}\""),
+            )
+        }
+    })
+}
+
 fn write_project_template(
     root: &Path,
     name: &str,
     template: ProjectTemplate,
+    engine_dependency: &str,
 ) -> Result<(), ProjectError> {
     for folder in ["src", "scenes", "assets", "shaders", "build"] {
         std::fs::create_dir_all(root.join(folder))?;
     }
 
     let package_name = cargo_package_name(name);
-    let engine_source = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let engine_dependency = if engine_source.join("Cargo.toml").is_file() {
-        let engine_path = engine_source.to_string_lossy().replace('\\', "\\\\");
-        format!("path = \"{engine_path}\"")
-    } else {
-        // A downloaded editor has no source checkout beside its executable.
-        // Use the matching GitHub release tag for generated game projects.
-        format!(
-            "git = \"https://github.com/GoingRusting/RustingEngine\", tag = \"v{}\"",
-            env!("CARGO_PKG_VERSION")
-        )
-    };
     let cargo = format!(
         "[package]\nname = \"{package_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nrusting_engine = {{ {engine_dependency}, default-features = false, features = [\"ui\"] }}\n\n[workspace]\n\n# Debug builds of the engine are too slow to play: optimize dependencies\n# and keep the game's own code quick to rebuild.\n[profile.dev.package.\"*\"]\nopt-level = 3\n"
     );

@@ -1099,6 +1099,10 @@ pub enum StepAction {
     /// Turns the mouse wheel `[dx, dy]` lines over the cursor, as a wheel
     /// does: `[0, -3]` scrolls the UI under the cursor three lines down.
     Scroll([f32; 2]),
+    /// Moves the mouse `[dx, dy]` pixels, as a raw mouse movement does:
+    /// `GameScene::mouse_motion` returns it on this tick. The cursor stays
+    /// where it is.
+    MouseMotion([f32; 2]),
     /// Tilts the gamepad's left stick, each axis -1..1 (`[0, 1]` is fully
     /// up), until another step moves it. Past half tilt it also presses the
     /// stick's direction (`PadLeftStickUp`, ...).
@@ -2189,6 +2193,12 @@ pub fn run_scenario(
                         .record_scroll(*lines);
                     Ok(format!("scroll {lines:?}"))
                 }
+                StepAction::MouseMotion(delta) => {
+                    app.world_mut()
+                        .resource_mut::<RuntimeInput>()
+                        .record_mouse_motion(*delta);
+                    Ok(format!("mouse motion {delta:?}"))
+                }
                 StepAction::LeftStick(tilt) => {
                     tilt_stick(app.world_mut(), Stick::Left, *tilt)
                 }
@@ -2529,6 +2539,7 @@ pub fn run_scenario(
                 | StepAction::Restart(_)
                 | StepAction::Pointer(_)
                 | StepAction::Scroll(_)
+                | StepAction::MouseMotion(_)
                 | StepAction::LeftStick(_)
                 | StepAction::RightStick(_)
                 | StepAction::Focus(_) => continue,
@@ -6031,6 +6042,38 @@ mod tests {
         let missing = run(&scenario(3, json!([{"tick": 1, "click": "Load"}])));
         let message = &missing.first_failure.unwrap().message;
         assert!(message.contains("no UI text `Load`"), "{message}");
+    }
+
+    #[test]
+    fn mouse_motion_steps_reach_the_tick_they_name() {
+        let mut app = game();
+        app.world_mut().spawn((
+            SceneId(Uuid::new_v4()),
+            crate::runtime::Counter {
+                name: "look".into(),
+                ..Default::default()
+            },
+        ));
+        app.add_system(ScheduleStage::Update, |world: &mut World| {
+            let [dx, _] = world.resource::<RuntimeInput>().mouse_motion();
+            let mut query = world.query::<&mut crate::runtime::Counter>();
+            for mut counter in query.iter_mut(world) {
+                counter.value += dx as i32;
+            }
+        });
+        let report = run_scenario(
+            &mut app,
+            &scenario(
+                4,
+                json!([
+                    {"tick": 2, "mouse_motion": [40, -10]},
+                    {"tick": 2, "expect": {"counter": "look", "equals": 40}},
+                    {"tick": 3, "expect": {"counter": "look", "equals": 40}},
+                ]),
+            ),
+            Path::new("."),
+        );
+        assert!(report.passed, "{report:?}");
     }
 
     #[cfg(feature = "ui")]

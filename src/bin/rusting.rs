@@ -237,18 +237,23 @@ fn run_command(args: &[String]) -> CliResult {
         ),
         ["doctor"] => cli::doctor(false),
         ["doctor", "--probe"] => cli::doctor(true),
-        ["new", parent, name] => {
-            cli::new_project(Path::new(parent), name, ProjectTemplate::Basic3d)
-        }
-        ["new", parent, name, "--template", template] => {
-            match ProjectTemplate::parse(template) {
-                Some(template) => {
-                    cli::new_project(Path::new(parent), name, template)
+        ["new", parent, name, flags @ ..] => {
+            let (mut template, mut engine) = (ProjectTemplate::Basic3d, None);
+            for pair in flags.chunks(2) {
+                match pair {
+                    ["--template", name] => match ProjectTemplate::parse(name) {
+                        Some(chosen) => template = chosen,
+                        None => return usage(
+                            "--template takes 3d, first-person, third-person, sandbox, 2d, starter, puzzle, top-down, racing, twin-stick, tower-defense, roguelike, card-game, rhythm, or empty",
+                        ),
+                    },
+                    ["--engine-path", path] => engine = Some(Path::new(*path)),
+                    _ => return usage(
+                        "new takes --template NAME and --engine-path ENGINE_FOLDER",
+                    ),
                 }
-                None => usage(
-                    "--template takes 3d, first-person, third-person, sandbox, 2d, starter, puzzle, top-down, racing, twin-stick, tower-defense, roguelike, card-game, rhythm, or empty",
-                ),
             }
+            cli::new_project(Path::new(parent), name, template, engine)
         }
         ["project", "inspect", root] => cli::inspect_project(Path::new(root)),
         ["impact", root, target] => cli::impact(Path::new(root), target),
@@ -264,7 +269,9 @@ fn run_command(args: &[String]) -> CliResult {
                     ["--for", value] if *verb == "claim" => {
                         seconds = value.parse().ok().filter(|s| *s > 0);
                     }
-                    _ => return usage("lease takes --as NAME and --for SECONDS"),
+                    _ => {
+                        return usage("lease takes --as NAME and --for SECONDS")
+                    }
                 }
             }
             let action = match (*verb, seconds) {
@@ -338,13 +345,16 @@ fn run_command(args: &[String]) -> CliResult {
             cli::patch_scene(Path::new(scene), Path::new(patch), true)
         }
         ["scene", "generate", root, rest @ ..] => {
-            let (mut force, mut dry_run, mut names) = (false, false, Vec::new());
+            let (mut force, mut dry_run, mut names) =
+                (false, false, Vec::new());
             for word in rest {
                 match *word {
                     "--force" => force = true,
                     "--dry-run" => dry_run = true,
                     flag if flag.starts_with("--") => {
-                        return usage(format!("unknown `scene generate` flag `{flag}`"))
+                        return usage(format!(
+                            "unknown `scene generate` flag `{flag}`"
+                        ))
                     }
                     name => names.push(name),
                 }
@@ -365,9 +375,10 @@ fn run_command(args: &[String]) -> CliResult {
             cli::retarget_clip(Path::new(scene), from, clip, to, dry_run)
         }
         ["scene", "add-model", scene, model, flags @ ..] => {
-            let mut name = Path::new(model)
-                .file_stem()
-                .map_or_else(|| "Model".to_owned(), |stem| stem.to_string_lossy().into_owned());
+            let mut name = Path::new(model).file_stem().map_or_else(
+                || "Model".to_owned(),
+                |stem| stem.to_string_lossy().into_owned(),
+            );
             let mut dry_run = false;
             let mut flags = flags.iter();
             while let Some(flag) = flags.next() {
@@ -377,12 +388,21 @@ fn run_command(args: &[String]) -> CliResult {
                         name = (*value).to_owned();
                         flags.next();
                     }
-                    _ => return usage(format!("unknown `scene add-model` flag `{flag}`")),
+                    _ => {
+                        return usage(format!(
+                            "unknown `scene add-model` flag `{flag}`"
+                        ))
+                    }
                 }
             }
             #[cfg(feature = "gltf")]
             {
-                cli::add_model(Path::new(scene), Path::new(model), &name, dry_run)
+                cli::add_model(
+                    Path::new(scene),
+                    Path::new(model),
+                    &name,
+                    dry_run,
+                )
             }
             #[cfg(not(feature = "gltf"))]
             {
@@ -444,12 +464,20 @@ fn run_command(args: &[String]) -> CliResult {
             while let Some(flag) = flags.next() {
                 match (*flag, flags.next()) {
                     ("--tick", Some(value)) => tick = value.parse().ok(),
-                    ("--entity", Some(value)) => entities.push(value.to_string()),
-                    _ => return usage("inspect takes --tick N and --entity NAME"),
+                    ("--entity", Some(value)) => {
+                        entities.push(value.to_string())
+                    }
+                    _ => {
+                        return usage(
+                            "inspect takes --tick N and --entity NAME",
+                        )
+                    }
                 }
             }
             match tick {
-                Some(tick) => cli::inspect_tick(Path::new(root), tick, &entities),
+                Some(tick) => {
+                    cli::inspect_tick(Path::new(root), tick, &entities)
+                }
                 None => usage("inspect requires --tick N"),
             }
         }
@@ -504,7 +532,9 @@ fn run_command(args: &[String]) -> CliResult {
                     },
                     "--without" => match flags.next() {
                         Some(name) => options.without.push(name.to_string()),
-                        _ => return usage("--without requires a component name"),
+                        _ => {
+                            return usage("--without requires a component name")
+                        }
                     },
                     "--exe" => match flags.next() {
                         Some(path) => options.exe = Some(path.into()),
@@ -534,7 +564,11 @@ fn run_command(args: &[String]) -> CliResult {
                 },
                 _ => return usage("bisect flags: --ticks N"),
             };
-            cli::bisect_game_projects(Path::new(first), Path::new(second), ticks)
+            cli::bisect_game_projects(
+                Path::new(first),
+                Path::new(second),
+                ticks,
+            )
         }
         ["fuzz", root, scenario, flags @ ..] => {
             let (mut first, mut count) = (0_u64, 20_u64);
@@ -546,17 +580,20 @@ fn run_command(args: &[String]) -> CliResult {
                 match (*flag, value, number) {
                     ("--seeds", _, Some(n)) => count = n,
                     ("--first-seed", _, Some(n)) => first = n,
-                    ("--action", Some(name), _) => actions.push(name.to_string()),
-                    _ => {
-                        return usage(
-                            "fuzz flags: --seeds N, --first-seed N, --action NAME",
-                        )
+                    ("--action", Some(name), _) => {
+                        actions.push(name.to_string())
                     }
+                    _ => return usage(
+                        "fuzz flags: --seeds N, --first-seed N, --action NAME",
+                    ),
                 }
             }
             let in_root = Path::new(root).join(scenario);
-            let scenario =
-                if in_root.exists() { in_root } else { scenario.into() };
+            let scenario = if in_root.exists() {
+                in_root
+            } else {
+                scenario.into()
+            };
             cli::fuzz_game_project(
                 Path::new(root),
                 &scenario,
@@ -603,8 +640,12 @@ fn run_command(args: &[String]) -> CliResult {
                 }
             }
             match bad {
-                Some(flag) => usage(format!("unknown `preset apply` flag `{flag}`")),
-                None => cli::apply_preset(Path::new(scene), name, &only, dry_run),
+                Some(flag) => {
+                    usage(format!("unknown `preset apply` flag `{flag}`"))
+                }
+                None => {
+                    cli::apply_preset(Path::new(scene), name, &only, dry_run)
+                }
             }
         }
         ["effect", "list"] => cli::list_effects(),
@@ -615,7 +656,8 @@ fn run_command(args: &[String]) -> CliResult {
             _ => usage("`recipe apply` takes only --dry-run"),
         },
         ["effect", "apply", scene, name, flags @ ..] => {
-            let (mut on, mut object, mut at, mut dry_run) = (None, None, None, false);
+            let (mut on, mut object, mut at, mut dry_run) =
+                (None, None, None, false);
             let mut flags = flags.iter();
             while let Some(flag) = flags.next() {
                 match (*flag, flags.clone().next()) {
@@ -629,15 +671,21 @@ fn run_command(args: &[String]) -> CliResult {
                         flags.next();
                     }
                     ("--at", Some(value)) => {
-                        let parts: Vec<f32> =
-                            value.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                        let parts: Vec<f32> = value
+                            .split(',')
+                            .filter_map(|v| v.trim().parse().ok())
+                            .collect();
                         let Ok(position) = <[f32; 3]>::try_from(parts) else {
                             return usage("--at takes X,Y,Z");
                         };
                         at = Some(position);
                         flags.next();
                     }
-                    _ => return usage(format!("unknown `effect apply` flag `{flag}`")),
+                    _ => {
+                        return usage(format!(
+                            "unknown `effect apply` flag `{flag}`"
+                        ))
+                    }
                 }
             }
             let target = match (on, object, at) {
@@ -724,8 +772,9 @@ fn run_command(args: &[String]) -> CliResult {
                         "--tint" => {
                             let hex = value.trim_start_matches('#');
                             let channel = |at: usize| {
-                                hex.get(at..at + 2)
-                                    .and_then(|c| u8::from_str_radix(c, 16).ok())
+                                hex.get(at..at + 2).and_then(|c| {
+                                    u8::from_str_radix(c, 16).ok()
+                                })
                             };
                             match (hex.len(), channel(0), channel(2), channel(4)) {
                                 (6, Some(r), Some(g), Some(b)) => {
@@ -848,8 +897,10 @@ fn run_command(args: &[String]) -> CliResult {
                         _ => return usage("--look requires YAW,PITCH"),
                     },
                     ("--pick-rect", Some(rect)) => {
-                        let parts: Vec<u32> =
-                            rect.split(',').filter_map(|v| v.parse().ok()).collect();
+                        let parts: Vec<u32> = rect
+                            .split(',')
+                            .filter_map(|v| v.parse().ok())
+                            .collect();
                         match parts[..] {
                             [x, y, w, h] if rect.split(',').count() == 4 => {
                                 options.pick_rects.push([x, y, w, h]);
@@ -874,7 +925,9 @@ fn run_command(args: &[String]) -> CliResult {
                     || !options.pick_rects.is_empty()
                     || options.at.is_some()
                 {
-                    return usage("--game takes no --pick, --pick-rect or --at");
+                    return usage(
+                        "--game takes no --pick, --pick-rect or --at",
+                    );
                 }
                 return cli::capture_game(Path::new(scene), &options);
             }
@@ -1016,6 +1069,7 @@ fn render_human(result: &CliResult) -> String {
             ("main_scene", "Main scene"),
             ("cargo_manifest", "Cargo manifest"),
             ("code_path", "Code"),
+            ("engine", "Engine"),
         ] {
             if let Some(value) = data.get(key).and_then(|v| v.as_str()) {
                 lines.push(format!("{label}: {value}"));

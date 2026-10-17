@@ -14,8 +14,8 @@ use crate::asset_import::{
     ImportSettings,
 };
 use crate::project::{
-    create_project_from, open_project, OpenProject, ProjectError,
-    ProjectTemplate,
+    create_project_with_engine, engine_dependency, open_project, OpenProject,
+    ProjectError, ProjectTemplate,
 };
 use crate::runtime::{
     cook_scene, read_scene_bytes, read_scene_document, SceneDocument,
@@ -316,14 +316,22 @@ fn project_data(project: &OpenProject) -> Value {
     })
 }
 
+/// `rusting new`; `engine` is `--engine-path`, the engine checkout the
+/// game builds against.
 pub fn new_project(
     parent: &Path,
     name: &str,
     template: ProjectTemplate,
+    engine: Option<&Path>,
 ) -> CliResult {
-    match create_project_from(parent, name, template) {
-        Ok(project) => {
+    let created = engine_dependency(engine).and_then(|(shown, _)| {
+        create_project_with_engine(parent, name, template, engine)
+            .map(|project| (project, shown))
+    });
+    match created {
+        Ok((project, engine)) => {
             let mut data = project_data(&project);
+            data["engine"] = json!(engine);
             data["next"] = json!(
                 "Run `rusting check`. The first build compiles the engine \
                  and takes a few minutes; later builds take seconds."
@@ -6956,11 +6964,45 @@ mod shape_tests {
     use super::*;
 
     #[test]
+    fn new_names_the_engine_it_builds_against() {
+        let parent = std::env::temp_dir()
+            .join(format!("rusting-engine-path-{}", Uuid::new_v4()));
+        let engine = parent.join("engine");
+        std::fs::create_dir_all(&engine).unwrap();
+        let default =
+            new_project(&parent, "Built", ProjectTemplate::Basic3d, None);
+        assert_eq!(default.data["engine"], env!("CARGO_MANIFEST_DIR"));
+        let missing = new_project(
+            &parent,
+            "Lost",
+            ProjectTemplate::Basic3d,
+            Some(&engine),
+        );
+        assert!(!missing.ok, "a folder without Cargo.toml is no engine");
+        assert!(!parent.join("Lost").exists());
+        std::fs::write(engine.join("Cargo.toml"), "").unwrap();
+        let chosen = new_project(
+            &parent,
+            "Chosen",
+            ProjectTemplate::Basic3d,
+            Some(&engine),
+        );
+        let engine = engine.canonicalize().unwrap();
+        assert_eq!(chosen.data["engine"], engine.to_string_lossy().as_ref());
+        let cargo =
+            std::fs::read_to_string(parent.join("Chosen/Cargo.toml")).unwrap();
+        assert!(cargo.contains(&format!("path = \"{}\"", engine.display())));
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
+    #[test]
     fn an_unchanged_project_skips_the_cook() {
         let parent = std::env::temp_dir()
             .join(format!("rusting-cook-skip-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&parent).unwrap();
-        assert!(new_project(&parent, "Skip", ProjectTemplate::Basic3d).ok);
+        assert!(
+            new_project(&parent, "Skip", ProjectTemplate::Basic3d, None).ok
+        );
         let root = parent.join("Skip");
         let cooked = root.join("build/main.rscene.bin");
         let modified =
@@ -7006,7 +7048,7 @@ mod shape_tests {
         let parent = std::env::temp_dir()
             .join(format!("rusting-preset-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&parent).unwrap();
-        assert!(new_project(&parent, "Pre", ProjectTemplate::Basic3d).ok);
+        assert!(new_project(&parent, "Pre", ProjectTemplate::Basic3d, None).ok);
         let root = parent.join("Pre");
         let manifest = root.join("project.json");
         let mut project: serde_json::Value =
@@ -7421,6 +7463,7 @@ mod hint_tests {
     }
 
     use super::*;
+    use crate::project::create_project_from;
 
     #[test]
     fn rustc_errors_get_the_engine_pattern_that_fixes_them() {

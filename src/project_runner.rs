@@ -803,6 +803,53 @@ impl GameScene<'_> {
             .insert(material)
     }
 
+    /// Registers a mesh built by game code, such as a terrain chunk, and
+    /// returns its handle for [`Self::spawn_mesh`]. Panics when an index is
+    /// out of range for the vertices.
+    pub fn create_mesh(
+        &mut self,
+        mesh: crate::assets::MeshAsset,
+    ) -> crate::assets::Handle<crate::assets::MeshAsset> {
+        check_mesh_indices(&mesh);
+        self.world.resource_mut::<AssetServer>().meshes.insert(mesh)
+    }
+
+    /// Edits a mesh from [`Self::create_mesh`] in place. Every object that
+    /// draws it shows the change on the next frame, so a chunk can be
+    /// rebuilt without a new handle. Returns false when the handle is
+    /// unknown; panics when an index ends up out of range.
+    pub fn edit_mesh(
+        &mut self,
+        handle: crate::assets::Handle<crate::assets::MeshAsset>,
+        edit: impl FnOnce(&mut crate::assets::MeshAsset),
+    ) -> bool {
+        let mut assets = self.world.resource_mut::<AssetServer>();
+        let Some(mesh) = assets.meshes.get_mut(handle) else {
+            return false;
+        };
+        edit(mesh);
+        check_mesh_indices(mesh);
+        true
+    }
+
+    /// Creates one visible object drawing `mesh` with `material`, under a
+    /// unique object name. Panics when a live object has the name.
+    pub fn spawn_mesh(
+        &mut self,
+        name: impl Into<String>,
+        transform: Transform,
+        mesh: crate::assets::Handle<crate::assets::MeshAsset>,
+        material: crate::assets::Handle<crate::assets::MaterialAsset>,
+    ) -> Entity {
+        self.spawn_renderable(
+            name.into(),
+            transform,
+            mesh,
+            material,
+            crate::runtime::ObjectClasses::default(),
+        )
+    }
+
     /// Changes the color used to clear the game render target.
     pub fn set_background_color(&mut self, color: [f32; 4]) {
         self.world.resource_mut::<RenderSettings>().background_color = color;
@@ -1863,6 +1910,15 @@ impl GameScene<'_> {
     #[must_use]
     pub fn scroll_delta(&self) -> [f32; 2] {
         self.world.resource::<RuntimeInput>().scroll()
+    }
+
+    /// Raw mouse movement in pixels since the last frame, or in a tick
+    /// function since the last tick: positive `x` is right, positive `y` is
+    /// toward the player. It keeps counting while the cursor is captured and
+    /// cannot move, so use it for mouse look.
+    #[must_use]
+    pub fn mouse_motion(&self) -> [f32; 2] {
+        self.world.resource::<RuntimeInput>().mouse_motion()
     }
 
     /// View size in pixels. In `rusting test` it is the scenario's
@@ -3892,6 +3948,15 @@ fn warn_missing_counter(name: &str, hint: impl FnOnce() -> Option<String>) {
 /// so each is warned about once.
 static MISSING_OBJECTS: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Panics naming the first index of `mesh` past its vertices: the GPU would
+/// read outside the vertex buffer.
+fn check_mesh_indices(mesh: &crate::assets::MeshAsset) {
+    let count = mesh.vertices.len();
+    if let Some(index) = mesh.indices.iter().find(|&&i| i as usize >= count) {
+        panic!("mesh index {index} is out of range for {count} vertices");
+    }
+}
 
 /// [`find_named_entity`] for setters that return nothing, such as
 /// `set_color` and `trigger`: a missing name warns once with the nearest
@@ -8160,6 +8225,45 @@ mod tests {
         assert!(revision(scene.world) > before);
         let texture = scene.world.resource::<AssetServer>().textures.get(paper);
         assert_eq!(texture.unwrap().rgba8[0], 0);
+    }
+
+    #[test]
+    fn game_code_draws_and_rebuilds_a_mesh_it_built() {
+        use crate::assets::{MeshAsset, MeshVertex};
+        let mut world = World::new();
+        world.insert_resource(AssetServer::default());
+        let mut scene = GameScene { world: &mut world };
+        let corner = |x: f32, y: f32| MeshVertex {
+            position: [x, y, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            ..MeshVertex::default()
+        };
+        let chunk = scene.create_mesh(MeshAsset {
+            vertices: vec![
+                corner(0.0, 0.0),
+                corner(1.0, 0.0),
+                corner(0.0, 1.0),
+            ],
+            indices: vec![0, 1, 2],
+        });
+        let material =
+            scene.create_material(crate::assets::MaterialAsset::default());
+        let entity =
+            scene.spawn_mesh("Chunk", Transform::default(), chunk, material);
+        let renderer = scene.world.get::<MeshRenderer>(entity).unwrap();
+        assert_eq!((renderer.mesh, renderer.material), (chunk, material));
+        let revision = |world: &World| {
+            world.resource::<AssetServer>().meshes.revision(chunk)
+        };
+        let before = revision(scene.world);
+        assert!(scene.edit_mesh(chunk, |mesh| mesh.vertices[2].color[0] = 0.5));
+        // The renderer uploads a mesh again when its revision moves.
+        assert!(revision(scene.world) > before);
+        let broken =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scene.edit_mesh(chunk, |mesh| mesh.indices.push(3));
+            }));
+        assert!(broken.is_err(), "an index past the vertices panics");
     }
 
     #[test]

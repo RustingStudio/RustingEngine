@@ -53,6 +53,7 @@ The engine binds the player controller's actions itself:
 | `scene.clicked()` | the HUD buttons clicked since the last frame |
 | `scene.window_focused()` | false while the window has lost focus |
 | `scene.scroll_delta()` | mouse wheel lines turned since the last frame (or tick); `[0, 1]` is one line away from the player |
+| `scene.mouse_motion()` | raw mouse movement in pixels since the last frame (or tick), also while the cursor is captured; for mouse look |
 
 ```rust
 use rusting_engine::prelude::*;
@@ -150,6 +151,7 @@ Scenario steps press actions by name:
 | `{"tick": 6, "release": "player.jump"}` | releases them |
 | `{"tick": 5, "tap": "pause"}` | presses and releases before the next tick |
 | `{"tick": 10, "pointer": [0.5, 0.5]}` | moves the cursor, as fractions of the view |
+| `{"tick": 5, "mouse_motion": [40, -10]}` | moves the mouse that many pixels, for mouse look; the cursor stays |
 | `{"tick": 2, "click": "New Game"}` | clicks the text with that label |
 
 `"at": 0.4` on a `press` or `tap` lands it 40% into the tick, so

@@ -130,8 +130,13 @@ let road = extrude(&[[-2.0, -0.2], [2.0, -0.2], [2.0, 0.0], [-2.0, 0.0]], &path)
 std::fs::write("assets/road.glb", road.glb("road", [0.3, 0.3, 0.32]))?;
 ```
 
-Point an entity's `mesh_renderer` at the saved `.glb`, or insert
-`road.asset()` into the `AssetServer` at run time. A `TriangleMesh` collider
+Point an entity's `mesh_renderer` at the saved `.glb`, or draw it at run
+time: `scene.create_mesh(road.asset())` returns a handle, and
+`scene.spawn_mesh("Road", transform, handle, material)` creates an object
+that draws it. `scene.edit_mesh(handle, |mesh| ...)` changes the mesh in
+place, and every object that draws it shows the change on the next frame.
+A vertex's `color` multiplies the material's base color;
+`rusting docs show api/MeshAsset` lists the fields. A `TriangleMesh` collider
 on the same entity collides with the exact surface (for fixed geometry); a
 `ConvexMesh` collider uses its convex hull (for bodies that move).
 

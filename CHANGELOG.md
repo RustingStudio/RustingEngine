@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.6.1] - 2026-10-18
+
+Fixes for problems found while building a game on 2.6.0: game code can now build and draw its own meshes, read raw mouse movement for mouse look, and test that look in scenarios, and `rusting new` says which engine a new game uses. Scenes, save files and game code from 2.6.0 work unchanged.
+
+### Game code
+
+- Game code can now draw meshes it builds itself, such as terrain chunks: `scene.create_mesh(mesh)` registers a mesh, `scene.spawn_mesh(name, transform, mesh, material)` shows it, and `scene.edit_mesh(handle, |mesh| ...)` changes it in place so every object using it updates on the next frame. `rusting docs show api/MeshAsset` explains the fields, including that a vertex color tints the material.
+- `scene.mouse_motion()` gives the raw mouse movement since the last frame, for a game's own mouse look. It keeps counting while the cursor is captured.
+
+### Tests and tools
+
+- Scenarios can move the mouse: `{"tick": 5, "mouse_motion": [40, -10]}` feeds that movement to the game on that tick.
+- `rusting new` now prints which engine folder the new game builds against, and `--engine-path <folder>` picks a different engine checkout.
+
 ## [2.6.0] - 2026-10-17
 
 A speed release. Projects build and start much sooner, big scenes load, save and spawn without slowing down, and physics, lighting and sound cost less each frame. Scenes, save files and game code from 2.5.7 work unchanged.

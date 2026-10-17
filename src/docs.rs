@@ -455,6 +455,8 @@ pub fn items() -> Vec<DocItem> {
         include_str!("runtime/hybrid_physics.rs"),
     ));
     items.push(struct_item("MaterialAsset", include_str!("assets/mod.rs")));
+    items.push(struct_item("MeshAsset", include_str!("assets/mod.rs")));
+    items.push(struct_item("MeshVertex", include_str!("assets/mod.rs")));
     items.push(struct_item("Sound", include_str!("runtime/audio.rs")));
     items.push(struct_item(
         "ParticleEmitter",
