@@ -19,7 +19,9 @@ use super::{
     SimulationClass, Visibility,
 };
 use crate::assets::{
-    procedural_sphere_mesh, AssetServer, Handle, MaterialAsset, MeshAsset,
+    procedural_primitive_mesh, procedural_sphere_mesh, AssetServer, Handle,
+    LodGroupAsset, LodLevel, LodMetric, MaterialAsset, MeshAsset,
+    PrimitiveShape, TextureAsset, TextureColorSpace, TextureSampler,
 };
 use crate::Transform;
 
@@ -220,6 +222,221 @@ pub struct RenderBenchmarkExtras {
     /// spot lights facing down. The first 8 point lights and 4 spots ask
     /// for shadows; the frame shadows one light at most.
     pub lights: usize,
+    /// City of this many static buildings in blocks of 5 by 5 lots, with
+    /// the meshes, materials and textures of
+    /// [`render_benchmark_city_assets`]. The camera then walks a square of
+    /// streets ([`render_benchmark_city_camera`]) instead of orbiting.
+    pub city: usize,
+}
+
+/// Building meshes (each with a LOD group), materials and 1024x1024
+/// textures of a city of `buildings`: 1000, 200 and 64 from 10,000
+/// buildings, fewer below.
+#[must_use]
+pub fn render_benchmark_city_assets(buildings: usize) -> [usize; 3] {
+    [
+        (buildings / 10).clamp(1, 1000),
+        (buildings / 50).clamp(1, 200),
+        (buildings / 156).clamp(1, 64),
+    ]
+}
+
+/// Edge of each city texture in texels.
+pub const RENDER_BENCHMARK_CITY_TEXTURE: u32 = 1024;
+/// Distance at which a building swaps its cylinder for a box.
+const CITY_LOD_DISTANCE: f32 = 60.0;
+/// Lots on each side of a block, the lot and street widths in metres.
+const CITY_BLOCK: usize = 5;
+const CITY_LOT: f32 = 4.0;
+const CITY_STREET: f32 = 8.0;
+
+/// Name of building `index` of the city.
+#[must_use]
+pub fn render_benchmark_building(index: usize) -> String {
+    format!("Benchmark Building {index}")
+}
+
+/// Blocks per side of the city's square, and its half width.
+fn city_layout(buildings: usize) -> (usize, f32) {
+    let blocks = buildings.div_ceil(CITY_BLOCK * CITY_BLOCK);
+    let side = (blocks as f32).sqrt().ceil().max(1.0) as usize;
+    (side, side as f32 * city_pitch() / 2.0)
+}
+
+fn city_pitch() -> f32 {
+    CITY_BLOCK as f32 * CITY_LOT + CITY_STREET
+}
+
+/// Width, height and depth of building mesh `index`.
+fn city_building_size(index: usize) -> [f32; 3] {
+    let hash = (index as u32 ^ 0x9e37_79b9).wrapping_mul(2_654_435_761);
+    let unit = |shift: u32| ((hash >> shift) & 255) as f32 / 255.0;
+    [
+        2.0 + 1.5 * unit(0),
+        4.0 + 36.0 * unit(8),
+        2.0 + 1.5 * unit(16),
+    ]
+}
+
+/// Centre of building `index`'s lot on the ground.
+fn city_lot(index: usize, side: usize, half: f32) -> [f32; 2] {
+    let lots = CITY_BLOCK * CITY_BLOCK;
+    let (block, lot) = (index / lots, index % lots);
+    let axis = |block: usize, lot: usize| {
+        -half
+            + CITY_STREET
+            + city_pitch() * block as f32
+            + CITY_LOT * (lot as f32 + 0.5)
+    };
+    [
+        axis(block % side, lot % CITY_BLOCK),
+        axis(block / side, lot / CITY_BLOCK),
+    ]
+}
+
+/// `mesh` with its positions scaled by `size`.
+fn scaled_mesh(mesh: &MeshAsset, size: [f32; 3]) -> MeshAsset {
+    let mut mesh = mesh.clone();
+    for vertex in &mut mesh.vertices {
+        let normal = [0, 1, 2].map(|axis| vertex.normal[axis] / size[axis]);
+        let length = normal.iter().map(|n| n * n).sum::<f32>().sqrt();
+        for axis in 0..3 {
+            vertex.position[axis] *= size[axis];
+            vertex.normal[axis] = normal[axis] / length.max(f32::EPSILON);
+        }
+    }
+    mesh
+}
+
+/// Facade texture `index`: a grid of windows, some lit.
+fn city_texture(index: usize) -> TextureAsset {
+    let edge = RENDER_BENCHMARK_CITY_TEXTURE as usize;
+    let mut rgba8 = Vec::with_capacity(edge * edge * 4);
+    for y in 0..edge {
+        for x in 0..edge {
+            let window = x % 64 > 16 && y % 64 > 24;
+            let lit = (index * 37 + x / 64 * 13 + y / 64 * 7).is_multiple_of(5);
+            let value = match (window, lit) {
+                (false, _) => 110u8,
+                (true, false) => 40,
+                (true, true) => 230,
+            };
+            rgba8.extend_from_slice(&[
+                value,
+                value,
+                value.saturating_sub(30),
+                255,
+            ]);
+        }
+    }
+    TextureAsset {
+        size: [RENDER_BENCHMARK_CITY_TEXTURE; 2],
+        rgba8,
+        color_space: TextureColorSpace::Srgb,
+        sampler: TextureSampler::default(),
+    }
+}
+
+fn spawn_city(world: &mut World, buildings: usize) {
+    if buildings == 0 {
+        return;
+    }
+    let [meshes, materials, textures] = render_benchmark_city_assets(buildings);
+    let (meshes, materials) = {
+        let mut assets =
+            world.get_resource_or_insert_with(AssetServer::default);
+        let textures: Vec<_> = (0..textures)
+            .map(|index| assets.textures.insert(city_texture(index)))
+            .collect();
+        let materials: Vec<_> = (0..materials)
+            .map(|index| {
+                let tint = (index % 4) as f32 / 3.0;
+                assets.materials.insert(MaterialAsset {
+                    name: format!("Benchmark City {index}"),
+                    base_color: [0.6 + 0.4 * tint, 0.7, 1.0 - 0.4 * tint, 1.0],
+                    roughness: 0.7,
+                    base_color_texture: Some(textures[index % textures.len()]),
+                    ..MaterialAsset::default()
+                })
+            })
+            .collect();
+        let tower = procedural_primitive_mesh(PrimitiveShape::Cylinder);
+        let block = procedural_primitive_mesh(PrimitiveShape::Cube);
+        let meshes: Vec<_> = (0..meshes)
+            .map(|index| {
+                let size = city_building_size(index);
+                let near = assets.meshes.insert(scaled_mesh(&tower, size));
+                let far = assets.meshes.insert(scaled_mesh(&block, size));
+                assets.lod_groups.insert(LodGroupAsset {
+                    metric: LodMetric::Distance,
+                    levels: vec![
+                        LodLevel {
+                            mesh: near,
+                            until: CITY_LOD_DISTANCE,
+                        },
+                        LodLevel {
+                            mesh: far,
+                            until: f32::INFINITY,
+                        },
+                    ],
+                });
+                near
+            })
+            .collect();
+        (meshes, materials)
+    };
+    let (side, half) = city_layout(buildings);
+    for index in 0..buildings {
+        let [x, z] = city_lot(index, side, half);
+        let height = city_building_size(index % meshes.len())[1];
+        world.spawn((
+            Name(render_benchmark_building(index)),
+            Transform {
+                position: [x, height / 2.0, z],
+                ..Transform::default()
+            },
+            MeshRenderer {
+                mesh: meshes[index % meshes.len()],
+                material: materials[index % materials.len()],
+                cast_shadows: true,
+                receive_shadows: true,
+            },
+            Visibility::default(),
+        ));
+    }
+}
+
+/// Street-level camera at `frame` of the city path: once round a square of
+/// streets in [`RENDER_BENCHMARK_FRAMES`] frames, facing the way it walks,
+/// so buildings hide most of the city. The path is closed.
+#[must_use]
+pub fn render_benchmark_city_camera(buildings: usize, frame: u32) -> Transform {
+    let (side, half) = city_layout(buildings);
+    let street =
+        |index: usize| -half + CITY_STREET / 2.0 + city_pitch() * index as f32;
+    let near = street(side / 4);
+    let far = street((side - 1 - side / 4).max(side / 4 + 1));
+    let turn = (frame % RENDER_BENCHMARK_FRAMES) as f32
+        / RENDER_BENCHMARK_FRAMES as f32
+        * 4.0;
+    let leg = (turn as usize).min(3);
+    let along = near + (far - near) * (turn - leg as f32);
+    let back = far + near - along;
+    let ([x, z], direction) = match leg {
+        0 => ([along, near], [1.0, 0.0]),
+        1 => ([far, along], [0.0, 1.0]),
+        2 => ([back, far], [-1.0, 0.0]),
+        _ => ([near, back], [0.0, -1.0]),
+    };
+    Transform {
+        position: [x, 1.7, z],
+        rotation: crate::engine::rotation_facing([
+            direction[0],
+            -0.1,
+            direction[1],
+        ]),
+        ..Transform::default()
+    }
 }
 
 /// Point lights, then spots, that ask for shadows in the extra lights.
@@ -345,6 +562,7 @@ pub fn spawn_render_benchmark_extras(
             ));
         }
     }
+    spawn_city(world, extras.city);
     let side = (extras.bears as f32).sqrt().ceil() as usize;
     (0..extras.bears)
         .map(|index| {
@@ -488,5 +706,57 @@ mod tests {
             spots.iter().filter(|light| light.shadows).count(),
         ];
         assert_eq!(shadowed, RENDER_BENCHMARK_SHADOWED_LIGHTS);
+    }
+
+    #[test]
+    fn city_shares_lod_meshes_and_textures_and_its_streets_are_clear() {
+        let buildings = 600;
+        let mut world = World::new();
+        spawn_render_benchmark_extras(
+            &mut world,
+            RenderBenchmarkExtras {
+                city: buildings,
+                ..RenderBenchmarkExtras::default()
+            },
+        );
+        let [meshes, materials, textures] =
+            render_benchmark_city_assets(buildings);
+        assert_eq!([meshes, materials, textures], [60, 12, 3]);
+        assert_eq!(render_benchmark_city_assets(10_000), [1000, 200, 64]);
+        let assets = world.resource::<AssetServer>();
+        assert_eq!(assets.lod_groups.len(), meshes);
+        let city_materials = assets
+            .materials
+            .iter()
+            .filter(|(_, material)| material.name.starts_with("Benchmark City"))
+            .count();
+        assert_eq!(city_materials, materials);
+        let lots: Vec<_> = world
+            .query::<(&Name, &Transform, &MeshRenderer)>()
+            .iter(&world)
+            .filter(|(name, ..)| name.0.starts_with("Benchmark Building"))
+            .map(|(_, transform, renderer)| (transform.position, renderer.mesh))
+            .collect();
+        assert_eq!(lots.len(), buildings);
+        let distinct: std::collections::HashSet<_> =
+            lots.iter().map(|(_, mesh)| *mesh).collect();
+        assert_eq!(distinct.len(), meshes);
+        // The walk is closed, at eye height, and never inside a building.
+        let first = render_benchmark_city_camera(buildings, 0);
+        let last =
+            render_benchmark_city_camera(buildings, RENDER_BENCHMARK_FRAMES);
+        assert_eq!(first, last);
+        for frame in (0..RENDER_BENCHMARK_FRAMES).step_by(5) {
+            let eye = render_benchmark_city_camera(buildings, frame).position;
+            assert_eq!(eye[1], 1.7);
+            for (position, _) in &lots {
+                let clear = (eye[0] - position[0]).abs() > CITY_LOT / 2.0
+                    || (eye[2] - position[2]).abs() > CITY_LOT / 2.0;
+                assert!(
+                    clear,
+                    "frame {frame} at {eye:?} is inside {position:?}"
+                );
+            }
+        }
     }
 }
