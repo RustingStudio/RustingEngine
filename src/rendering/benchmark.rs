@@ -136,6 +136,8 @@ pub struct RenderBenchmarkReport {
     pub city: usize,
     #[serde(default)]
     pub effects: bool,
+    #[serde(default)]
+    pub probes: bool,
     /// Most draws and triangles of the camera-screen feeds in one frame;
     /// `draws` and `triangles` leave them out.
     #[serde(default)]
@@ -175,6 +177,7 @@ impl RenderBenchmarkReport {
             lights: self.lights,
             city: self.city,
             effects: self.effects,
+            probes: self.probes,
         }
     }
 
@@ -458,6 +461,7 @@ pub fn run_render_benchmark_with(
         lights: extras.lights,
         city: extras.city,
         effects: extras.effects,
+        probes: extras.probes,
         ..RenderBenchmarkReport::default()
     };
     let mut frame_times = Vec::with_capacity(frames as usize);

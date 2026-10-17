@@ -233,7 +233,14 @@ pub struct RenderBenchmarkExtras {
     /// particles in alpha and additive emitters, see-through spheres, and
     /// skinned characters bending on the GPU.
     pub effects: bool,
+    /// A [`super::LightProbeGrid`] of [`RENDER_BENCHMARK_PROBES`] probes
+    /// over the whole scene; the High profile relights it every frame.
+    pub probes: bool,
 }
+
+/// Probes along each axis of the extras' light probe grid: the renderer's
+/// cap of 64.
+pub const RENDER_BENCHMARK_PROBES: [u32; 3] = [4, 4, 4];
 
 /// GPU particles, blended instances and skinned characters of the effects
 /// mode, and the emitters the particles share.
@@ -743,6 +750,20 @@ pub fn spawn_render_benchmark_extras(
     if extras.effects {
         spawn_effects(world);
     }
+    if extras.probes {
+        world.spawn((
+            Name("Benchmark Light Probes".into()),
+            Transform {
+                position: [0.0, 6.0, 0.0],
+                ..Transform::default()
+            },
+            super::LightProbeGrid {
+                extents: [24.0, 6.0, 24.0],
+                resolution: RENDER_BENCHMARK_PROBES,
+                intensity: 1.0,
+            },
+        ));
+    }
     let side = (extras.bears as f32).sqrt().ceil() as usize;
     (0..extras.bears)
         .map(|index| {
@@ -988,5 +1009,24 @@ mod tests {
         assert_eq!(jobs.len(), characters);
         let bent = jobs[0].matrices[1];
         assert_ne!(bent, jobs[0].matrices[0], "the spine bends off the hip");
+    }
+
+    #[test]
+    fn probes_add_one_full_grid_over_the_scene() {
+        let mut world = World::new();
+        spawn_render_benchmark_extras(
+            &mut world,
+            RenderBenchmarkExtras {
+                probes: true,
+                ..RenderBenchmarkExtras::default()
+            },
+        );
+        let grids: Vec<_> = world
+            .query::<&super::super::LightProbeGrid>()
+            .iter(&world)
+            .map(|grid| grid.resolution)
+            .collect();
+        assert_eq!(grids, [RENDER_BENCHMARK_PROBES]);
+        assert_eq!(RENDER_BENCHMARK_PROBES.iter().product::<u32>(), 64);
     }
 }
