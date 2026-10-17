@@ -736,12 +736,35 @@ known issue noted in its test.
   7.1 s; it may be `include_bytes!`. Verify: a second new project's first
   run under 15 s; a scene edit leaves every crate Fresh.
   - T9 Done: new `project::cargo_command()` starts every game cargo call (`cli.rs` `cargo`, the editor's check/build and run) with `CARGO_BUILD_BUILD_DIR` set to `~/.cache/rusting/build-<version>` (`collab::cache_root()`, now shared with the collab mirror; with no user cache directory it sets nothing rather than fall back to a shared temporary folder, where another user could plant build artifacts, as a commit security review flagged), unless `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or `CARGO_BUILD_BUILD_DIR` is set. It shares Cargo's build dir (stable since Cargo 1.91; 1.95 here), not the target dir, so each game's binary stays in its own `target/` and same-named games cannot overwrite each other; `built_executable` still finds it through `cargo metadata`. Measured with `rusting run <new project> --ticks 1 --json`, projects pinned to a snapshot of the engine at 04ecffd, `XDG_CACHE_HOME` in `target/perf-loop/t9`: before, two new projects' first runs took 132.3 and 118.5 s with 1.9 GB `target/` each; after, the first project took 123.7 s and the next three 6.4, 1.8 and 1.9 s (median 1.9 s) with 46 MB `target/` each (shared folder 2.0 GB). The 7.1 s scene-edit rebuild did not reproduce: the template has no `include_bytes!` (`rusting_game!` reads `build/main.rscene.bin` at run time), and a scene edit run took 172 ms before and 184 ms after with the game binary's mtime unchanged, so nothing was rebuilt. `docs/concepts.md` "Build times" describes the shared folder and the overrides. Unit test `game_builds_share_one_build_dir_unless_the_user_chose_one`. Full check passed (2723 tests).
-- [ ] **T8 Skip the cook when nothing changed.** A warm `run --ticks 1` at
+- [x] **T8 Skip the cook when nothing changed.** (split; see T8a-T8c) A warm `run --ticks 1` at
   10K entities takes 852 ms, while the game reaches its first frame in
   about 110 ms. The rest is the cook (461 ms), the cargo no-op (120 ms) and
   writing the 20 MB `build/final.rscene`. Skip the cook on unchanged scene
   and asset hashes, write `final.rscene` only on request, and skip cargo
   when the binary is newer than the sources.
+  - Split: T8a skips the cook; T8b writes `final.rscene` only on request; T8c
+    skips the cargo no-op.
+  - [x] **T8a Skip the cook.** Done: `cook_project` (`cli.rs`) writes
+    `build/cook-inputs.txt`, the path, size and modified time of every project
+    file outside `build/`, `target/`, `.git/` and `.rusting/` plus the running
+    `rusting` executable and the cooked scene. When the stamp still matches, it
+    returns the same success without validating or cooking. A failed
+    validation or cook writes no stamp. `.rusting/` is left out because every
+    CLI command appends to its journal; with it in, the stamp never matched.
+    Limit: asset or instance files outside the project root are not stamped
+    (`ponytail:` note). Measured on a new project with a 10K-entity main scene
+    (`target/perf-loop/t8`, engine pinned to a snapshot), new and old binaries
+    alternating, 3 runs each, twice: `rusting cook` 134-150 ms to 1-2 ms;
+    warm unchanged `rusting run --ticks 1` 438-487 ms (median 462) to 290-354
+    ms (median 312) after the first run, which still cooks. Unit test
+    `an_unchanged_project_skips_the_cook` (unchanged, scene edit, deleted
+    cooked scene, and a symbolic link loop in `assets/`). The walk reads each real folder once, so a link loop cannot recurse until the stack overflows, which a commit security review flagged in the first version. Full check passed (2725 tests).
+  - [-] **T8b Write `final.rscene` only on request.** Blocked: owner decision. `run --ticks`
+    reports `final_scene` and docs point `rusting diff` at it, so making it
+    opt-in changes the CLI output (owner decision). At 10K entities it is 19 MB.
+  - [-] **T8c Skip the cargo no-op.** Blocked: not worth the risk. The no-op `cargo build` is 120 ms of the
+    312 ms warm run. Skipping it means redoing Cargo's freshness check (path
+    dependencies, `Cargo.lock`, features, profile), so it is left open.
 
 ## Phase 2: structural (medium effort)
 
@@ -1531,3 +1554,4 @@ test code) found no per-frame allocation or scan.
 - 2026-10-17 11:40 Discovery sweep 6 (benchmarks plus `rusting` scene commands at 50K): counters match sweep 5; T7 also made `fix` 1.49 to 0.54 s; added P8 (`scene patch` quadratic, 170 s at 50K), P9 (collab `diff_scene` quadratic, 0.89 s at 10K every 100 ms) and P10 (`scene inspect` parses twice); next T13.
 - 2026-10-17 12:00 T13 done (regression scenes split into 8 tests, both runs on threads; 186.7 to 57.3 s, library suite 211 to 89 s); full check passed; commit follows 63b8b90; 1 item since sweep 6; next T9.
 - 12:19 T9 done (shared Cargo build dir per engine version: a second new project's first run 118-132 s to 1.9 s, `target/` 1.9 GB to 46 MB; the 7.1 s scene-edit rebuild did not reproduce); full check passed (2723 tests); 2 items since sweep 6; next T8.
+- 12:58 T8 split into T8a-T8c; T8a done (cook skipped on an unchanged project: cook 140 to 1 ms, warm `run --ticks 1` 462 to 312 ms at 10K entities); T8b blocked (owner decision, CLI output change), T8c blocked (120 ms cargo no-op, would redo Cargo's freshness check); full check passed (2725 tests); 3 items since sweep 6; next X4.
