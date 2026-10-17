@@ -2339,26 +2339,37 @@ pub fn run_scenario(
         }
         events.extend(seen);
 
+        // Checks change nothing, so invariants on one entity share one
+        // lookup and one scene form per tick.
+        let mut found = std::collections::HashMap::new();
+        let mut states = std::collections::HashMap::new();
         for (index, invariant) in scenario.invariants.iter().enumerate() {
             if broken[index] {
                 continue;
             }
-            // ponytail: rebuilds the scene document per invariant per tick;
-            // cache one snapshot per tick if a run with many is too slow.
-            let missing = if invariant.entity != AUDIO_ENTITY
-                && find_entity(world, &invariant.entity, |_, _| true).is_none()
+            let wanted = invariant.entity.as_str();
+            let entity = *found.entry(wanted).or_insert_with(|| {
+                (wanted != AUDIO_ENTITY)
+                    .then(|| find_entity(world, wanted, |_, _| true))
+            });
+            let exists = entity.is_none_or(|entity| entity.is_some());
+            if (exists || invariant.exists.is_some())
+                && !states.contains_key(wanted)
             {
-                true
-            } else {
-                // An entity that exists but cannot be read is a failure,
-                // which `check_value` reports.
-                reflected(world, &invariant.entity)
-                    .is_ok_and(|state| state.pointer(&invariant.path).is_none())
-            };
+                let state = reflected_as(world, wanted, entity.flatten());
+                states.insert(wanted, state);
+            }
+            // An entity that exists but cannot be read is a failure, which
+            // `check_state` reports.
+            let missing = !exists
+                || states[wanted].as_ref().is_ok_and(|state| {
+                    state.pointer(&invariant.path).is_none()
+                });
             if missing && invariant.exists.is_none() {
                 continue;
             }
-            if let Err((message, actual)) = check_value(world, invariant) {
+            let state = states[wanted].clone();
+            if let Err((message, actual)) = check_state(invariant, state) {
                 broken[index] = true;
                 report.steps.push(StepResult {
                     tick,
@@ -3193,6 +3204,18 @@ pub(crate) fn reflected(
     world: &mut World,
     wanted: &str,
 ) -> Result<Value, String> {
+    let found = (wanted != AUDIO_ENTITY && !wanted.starts_with(CLASS_PREFIX))
+        .then(|| find_entity(world, wanted, |_, _| true))
+        .flatten();
+    reflected_as(world, wanted, found)
+}
+
+/// [`reflected`] with `wanted` already looked up as `found`.
+fn reflected_as(
+    world: &mut World,
+    wanted: &str,
+    found: Option<Entity>,
+) -> Result<Value, String> {
     if wanted == AUDIO_ENTITY {
         let queue = world
             .get_resource::<crate::runtime::AudioQueue>()
@@ -3218,7 +3241,6 @@ pub(crate) fn reflected(
     if let Some(class) = wanted.strip_prefix(CLASS_PREFIX) {
         return class_state(world, class);
     }
-    let found = find_entity(world, wanted, |_, _| true);
     if let (None, Some(counter)) = (found, wanted.strip_prefix(COUNTER_PREFIX))
     {
         // Game code reads a counter nobody created yet as 0; so do checks.
@@ -3545,8 +3567,12 @@ fn near_paths(state: &Value, path: &str) -> String {
 }
 
 fn check_value(world: &mut World, expect: &Expectation) -> Check {
+    check_state(expect, reflected(world, &expect.entity))
+}
+
+/// [`check_value`] on the entity's scene form, already read.
+fn check_state(expect: &Expectation, state: Result<Value, String>) -> Check {
     let subject = format!("`{}` {}", expect.entity, expect.path);
-    let state = reflected(world, &expect.entity);
     if let Some(wanted) = expect.exists {
         // A counter nobody created reads as 0 but does not exist.
         let found = state.as_ref().is_ok_and(|state| {
@@ -4117,6 +4143,8 @@ mod tests {
             {"entity": "Cube", "path": "/transform/position", "finite": true},
             {"entity": "Cube", "path": "/transform/position/1", "greater_than": -1000.0},
             {"entity": "Gone", "path": "/transform", "finite": true},
+            {"entity": "Cube", "path": "/transform", "exists": true},
+            {"entity": "counter:coins", "path": "/components", "exists": false},
         ]))
         .unwrap();
         let report = run(&holds);
