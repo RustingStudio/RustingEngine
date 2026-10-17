@@ -1,26 +1,41 @@
 # Changelog
 
-## [Unreleased]
+## [2.6.0] - 2026-10-17
 
-### Changed
+A speed release. Projects build and start much sooner, big scenes load, save and spawn without slowing down, and physics, lighting and sound cost less each frame. Scenes, save files and game code from 2.5.7 work unchanged.
 
-- The slow-motion warning also prints when frames keep hitting the fixed-step cap while the CPU steps are fast, as in a GPU-bound scene with 100K bodies.
-- Scenes with many point and spot lights render faster: the GPU skips lights that cannot reach a pixel (256 lights: scene pass about 29% faster).
-- GPU physics finds contacts faster in crowded scenes (100,000 falling cubes: contact pass 224 to 161 ms a frame).
-- GPU physics handles very large bodies (ground slabs, walls) faster: their contact pass at 100,000 falling cubes went from 28 to 3 ms a frame.
-- Camera screens upload moving objects once per frame instead of once per screen (6 screens over 5000 bears: 9.3 to 2.2 MB a frame).
-- `rusting validate` is about 3x faster on big scenes: 1.5 s to 0.5 s for 50,000 objects.
-- New projects build in seconds once one project has built the engine: the CLI and editor share one engine build per engine version in `~/.cache/rusting/build-<version>` (second project's first `rusting run` 118 s to 1.9 s, its `target/` 1.9 GB to 46 MB).
-- `rusting run`, `test` and `cook` skip validating and cooking when no project file changed since the last cook (10,000-object scene: cook 140 ms to 1 ms, warm `run --ticks 1` 462 to 312 ms).
-- The first play of a long sound no longer stalls the frame: it streams while the clip decodes in the background (60 s MP3: 34 ms to 0.3 ms).
-- Loading or undoing in a scene with many distinct inline materials is fast again: each renderer no longer compares its material with every material in the pool (10K materials: 202 ms to 2 ms).
-- Saving a big folder-form scene is fast again: the check for removed entity files no longer compares every file with every entity (10K entities: 7 s to 32 ms).
-- Scenario invariants on big scenes run faster: checks on the same object share one lookup per tick (4 invariants at 20K objects: 0.92 to 0.17 ms a tick).
-- HUD elements and 2D cameras that follow an object no longer search every name each frame, so many name tags in a big scene cost nothing extra (50K objects: 0.024 ms per follower to 0.0002 ms).
-- Loading many textures or meshes in the background no longer stalls CPU physics: asset decodes run on their own small thread pool (tick p99 while 50 textures load: 108 to 3 ms).
-- Spawning many named objects from game code no longer slows down with each object: 100,000 cubes spawn in 0.26 s instead of 10.7 s.
+### Faster builds and starts
+
+- After the first project, new projects build in seconds instead of minutes: all projects on a machine now share one engine build (a second project's first run: 2 minutes to 2 seconds, and about 40 times less disk space).
+- `rusting run`, `test` and `cook` skip work when nothing in the project changed since the last run.
+- `rusting validate` checks big scenes about 3 times faster.
+
+### Big scenes
+
+- Spawning many objects from game code stays fast: 100,000 objects spawn in a quarter of a second instead of 11 seconds.
+- Saving and loading big scenes is much faster, most of all scenes saved as a folder or with many different materials (saving 10,000 objects in a folder: 7 seconds to 0.03 seconds).
+- Loading textures and models in the background no longer makes physics stutter.
+- Name tags, HUD markers and 2D cameras that follow objects cost almost nothing, however big the scene.
+- Scenario tests run faster on big scenes.
+
+### Rendering and physics
+
+- Scenes with many lights render faster (256 lights: about 30% faster).
+- GPU physics is faster in crowded scenes and with large bodies such as floors and walls (100,000 falling cubes: about a third less time spent finding contacts).
+- In-game camera screens send about 4 times less data to the GPU.
+
+### Sound
+
+- Long music and sound files start playing at once, without a hitch, while the rest of the file decodes.
+
+### Tools
+
+- The slow-motion warning now also appears when the GPU, not the CPU, cannot keep up.
+- `render_bench` and `physics_bench` give more trustworthy numbers: CPU and GPU time per phase, upload size by kind, and a warning when another program is using the GPU.
 
 ## [2.5.7] - 2026-10-16
+
+Weather and the sea: endless oceans with real waves and foam, clouds, rain on the camera lens, surfaces that get wet, scene-wide wind, and terrain heights read from an image. Also mouse wheel input, cursor capture, lighter textures and shadows for low settings, and a relay that is safe to run on the internet.
 
 Needs `rusting-core` 0.3.0, which adds `RuntimeInput::scroll`, `record_scroll` and `cursor_capture_asked` and the `RenderSettings::max_texture_size` field (a new public field, so struct literals of `RenderSettings` need `..Default::default()`).
 
@@ -37,71 +52,73 @@ Needs `rusting-core` 0.3.0, which adds `RuntimeInput::scroll`, `record_scroll` a
 - `rusting test` on a scenario folder cooks and builds the game once, then runs every scenario with that build, instead of running `cargo build` before each one. The result gives the build time as `build_ms`.
 - `rusting.water` and `WaterShading` take `crest_foam`: the crests of steep Gerstner waves turn white where the waves pinch the surface together (the Jacobian of their sideways sway).
 - Water and ocean waves now move in the scene vertex shader. The surface grid uploads once instead of every tick, so large seas cost less CPU time.
-- `GameScene::set_max_texture_size(px)` and `RenderSettings::max_texture_size`: textures larger than the cap upload at half size until they fit, so a Low preset loads 2K textures at 1K (RAFT).
-- `ShadowQuality` sets the sun's cascade count: 2 on Low, 3 on Medium and 4 on High, so low settings render fewer shadow views (RAFT).
-- `GameScene::resolved_quality()`: the quality profile the renderer draws with, `Auto` resolved from the GPU, so game content can scale with it (RAFT).
-- `rusting.render_layer` (`RenderLayer::Viewmodel`) on a mesh and `rusting.viewmodel_camera` (`ViewmodelCamera { vertical_fov_radians }`) on the active camera: held tools draw over the world with their own field of view and never poke into walls (RAFT).
+- `GameScene::set_max_texture_size(px)` and `RenderSettings::max_texture_size`: textures larger than the cap upload at half size until they fit, so a Low preset loads 2K textures at 1K.
+- `ShadowQuality` sets the sun's cascade count: 2 on Low, 3 on Medium and 4 on High, so low settings render fewer shadow views.
+- `GameScene::resolved_quality()`: the quality profile the renderer draws with, `Auto` resolved from the GPU, so game content can scale with it.
+- `rusting.render_layer` (`RenderLayer::Viewmodel`) on a mesh and `rusting.viewmodel_camera` (`ViewmodelCamera { vertical_fov_radians }`) on the active camera: held tools draw over the world with their own field of view and never poke into walls.
 - `ColorGrading::lens_droplets` (0 to 1): rain drops on the camera lens that bend the image behind them and fade after a few seconds, for first-person views in storms.
 - `GameScene::set_wetness(0..1)` and `MaterialAsset::wettable`: wettable materials darken and turn glossy as the global wetness rises, so decks, sails and rocks get wet in the rain, not only terrain.
-- `rusting.particle_blocker` boxes and the emitter option `blockers`: CPU particles die inside the boxes and below `rusting.heightfield` ground, so rain stops at roofs (RAFT).
-- `rusting.procedural_sky` draws clouds: `cloud_cover` (0..1), `cloud_darkness` (0..1), `cloud_speed` (m/s) and `wind_direction` (world x, z). They glow at their edges toward the sun and hide its disc; lighting still sees the clear sky (RAFT).
-- `rusting.water` `ocean: true` makes an endless sea: bodies float and players swim everywhere, and the surface grid follows the active camera with cells that grow away from it (RAFT).
-- `rusting.water` takes `waves`, a list of Gerstner `OceanWave`s (`direction`, `length`, `height`, `steepness`) with sharp crests and analytic normals in place of the three sines, and `time`, a game clock for the waves in place of the fixed tick. `WaterBody::wave` returns the swayed surface and takes its time as `f64`, so waves keep their shape hours in; `WaterBody` is no longer `Copy` (RAFT).
-- Scenario step `{"scroll": [dx, dy]}` turns the mouse wheel over the cursor, so a scenario can scroll an egui `ScrollArea` and `click` rows below the fold. Game code reads the wheel with `RuntimeInput::scroll()`, in lines, from the window too (RAFT).
-- Scenario step `{"key": "SuperLeft"}` taps one key by its `KeyCode` name, for keys no action uses (RAFT).
-- `GameScene::set_cursor_captured(bool)` grabs or frees the cursor; called on the frame Esc went down, it keeps the player controller from freeing the cursor for an Esc the game used. `set_mouse_look(.., true)` now grabs the cursor at once while the window has focus, and losing focus frees it (RAFT).
+- `rusting.particle_blocker` boxes and the emitter option `blockers`: CPU particles die inside the boxes and below `rusting.heightfield` ground, so rain stops at roofs.
+- `rusting.procedural_sky` draws clouds: `cloud_cover` (0..1), `cloud_darkness` (0..1), `cloud_speed` (m/s) and `wind_direction` (world x, z). They glow at their edges toward the sun and hide its disc; lighting still sees the clear sky.
+- `rusting.water` `ocean: true` makes an endless sea: bodies float and players swim everywhere, and the surface grid follows the active camera with cells that grow away from it.
+- `rusting.water` takes `waves`, a list of Gerstner `OceanWave`s (`direction`, `length`, `height`, `steepness`) with sharp crests and analytic normals in place of the three sines, and `time`, a game clock for the waves in place of the fixed tick. `WaterBody::wave` returns the swayed surface and takes its time as `f64`, so waves keep their shape hours in; `WaterBody` is no longer `Copy`.
+- Scenario step `{"scroll": [dx, dy]}` turns the mouse wheel over the cursor, so a scenario can scroll an egui `ScrollArea` and `click` rows below the fold. Game code reads the wheel with `RuntimeInput::scroll()`, in lines, from the window too.
+- Scenario step `{"key": "SuperLeft"}` taps one key by its `KeyCode` name, for keys no action uses.
+- `GameScene::set_cursor_captured(bool)` grabs or frees the cursor; called on the frame Esc went down, it keeps the player controller from freeing the cursor for an Esc the game used. `set_mouse_look(.., true)` now grabs the cursor at once while the window has focus, and losing focus frees it.
 
 ### Changed
 
-- The relay (`rusting relay`, `net::run_relay`) is safe to expose for `NetSession::host_room` / `join_room`: each connection writes through its own bounded queue, so a peer that stops reading is cut off instead of stalling every room; `RelayLimits` gains `max_rooms` (256), `max_clients_per_room` (64), `room_attempts_per_minute` (30, per address), `idle_timeout` (10 minutes after the handshake) and `send_queue` (1 MiB, split into equal shares per client on a host's connection); a sender over `bytes_per_second`, or a message larger than one second of it, is now dropped instead of slowed (RAFT).
+- The relay (`rusting relay`, `net::run_relay`) is safe to expose for `NetSession::host_room` / `join_room`: each connection writes through its own bounded queue, so a peer that stops reading is cut off instead of stalling every room; `RelayLimits` gains `max_rooms` (256), `max_clients_per_room` (64), `room_attempts_per_minute` (30, per address), `idle_timeout` (10 minutes after the handshake) and `send_queue` (1 MiB, split into equal shares per client on a host's connection); a sender over `bytes_per_second`, or a message larger than one second of it, is now dropped instead of slowed.
 
 ### Fixed
 
-- `Orientation` keys and crossfades blend the short way round, so a key and its negated twin no longer collapse or spin the bone, and a crossfade eases a transform track only the old clip keys back to its rest value instead of leaving it where the old clip stopped (RAFT).
-- `GameScene::raycast` and its variants hit a scene's colliders from the first fixed tick: loading a project, `load_scene` and `restart` build the physics bodies at once, with child colliders at their propagated poses, instead of after the first physics step (RAFT).
-- `FrameTime::real_delta` reads the real frame time again while an overloaded app runs in slow motion; only the game clock is clamped to one fixed step. Replays record the real delta beside the clamped one (`ReplayFrame::real_nanos`) (RAFT).
+- `Orientation` keys and crossfades blend the short way round, so a key and its negated twin no longer collapse or spin the bone, and a crossfade eases a transform track only the old clip keys back to its rest value instead of leaving it where the old clip stopped.
+- `GameScene::raycast` and its variants hit a scene's colliders from the first fixed tick: loading a project, `load_scene` and `restart` build the physics bodies at once, with child colliders at their propagated poses, instead of after the first physics step.
+- `FrameTime::real_delta` reads the real frame time again while an overloaded app runs in slow motion; only the game clock is clamped to one fixed step. Replays record the real delta beside the clamped one (`ReplayFrame::real_nanos`).
 
 ## [2.5.6] - 2026-10-14
 
+Better open worlds: sharper terrain without seams, trees that sway in the wind, grass and plants that follow the hills, nicer water, much cheaper shadows, and fast physics on big terrains. Games can save when they close and share a world seed over the network; the network protocol is now version 4, so update hosts, clients and relays together.
+
 ### Added
 
-- `GameScene::exiting()`: game code gets one last update, with no tick and `exiting()` true, when the window closes, after `scene.quit()`, and when a dedicated server gets Ctrl+C or SIGTERM (a console close on Windows), so it can write its save. `App::run_exit_update` runs it for custom loops. `save_data` already writes through a temporary file and a rename (WILDROOT F25).
-- `rusting run --bench --json` reports `passes_p50_ms`, and `rusting test --json` reports `perf.render.passes_ms`: GPU milliseconds per pass, per shadow cascade, and per opaque, terrain, foliage and sky part of the scene pass. The plain `bench:` output names the three costliest passes (WILDROOT F15).
-- `rusting.terrain` layers take optional `normal` (OpenGL-style normal map), `roughness` (red channel) and `tiling` (metres per repeat; 0 uses the terrain's) fields. Layers without them look as before (WILDROOT F3).
-- The net join handshake carries the host's world seed: the host calls `NetSession::set_seed(scene.seed())`, a client reads `NetSession::seed()` after joining, directly or through a relay, and applies it with the new `GameScene::set_seed`. The wire protocol is now version 4, so hosts, clients and relays must all be updated together (WILDROOT F21).
-- `rusting.terrain` takes a terrain-wide `tint` (linear rgb, default white) multiplied into every layer and a `roughness` (default 1) that scales every layer's roughness. Changing only these two updates the terrain material without rebuilding chunk meshes, LOD groups or layer arrays, and `GameScene::set_terrain_look(name, tint, roughness)` sets them without a trip through JSON. A material color on a terrain now tints the blended layers instead of skewing the splat weights (WILDROOT F23).
-- `net::interpolate::Track` blends a remote object's plain `(tick, position)` samples for games that send their own snapshots, without a replica or `NetTransform`: `push(tick, position)` in any order, `at(tick)` with a fractional tick, `newest()` (WILDROOT F18).
-- `rusting asset import --linear` (and `reimport --linear`) marks an image as data and cooks `<name>-linear.rtexture` beside it, which the `reference` field points at. A plain image in a material's normal, metallic-roughness or occlusion slot now loads as linear data, from scene files and from the Inspector. `AssetServer::load_linear_texture` and `assets::cook_linear_texture` expose both paths (WILDROOT F24).
-- `rusting.foliage` takes `conform` (default false), which sets each copy on the heightfield below it so a scatter follows hills, and `layers` (default empty), terrain layer indices a copy must stand on, such as grass but not sand. Copies are placed again when the object, heightfield or terrain changes (WILDROOT F12).
-- Materials take a `sway` block (`MaterialSway`: `amplitude`, `frequency`, `height`) that bends every mesh using them in the `rusting.force_field` winds at its origin, in the vertex shader, so tree crowns sway for no CPU cost. `frequency` adds gusts phased by position and `height` keeps the base rooted while the crown curves. The editor material inspector shows it, and cooked scenes move to format version 11; version 10 scenes load without sway (WILDROOT F13).
-- `rusting.water` takes optional `deep_color`, `depth_fade`, `shore_foam`, `ripples` and `ripple_length`: the surface fades to the deep color by the metres of water the view crosses, draws white foam where the ground nears the surface, and lights small scrolling waves. They read the opaque scene depth, which the renderer now copies for water even with reflections off. The defaults keep the plain one-color surface (WILDROOT F7).
-- glTF import accepts `KHR_texture_transform`: the offset, rotation and scale the material's textures share are folded into `TEXCOORD_0`, and textures with different transforms fail with an error naming the material instead of `Unsupported extension` (WILDROOT F8).
-- `PlayerController::step(physics, body, shape, position, input, water, floor_pose, dt)` runs one fixed tick of player movement from a `PlayerInput` (`forward`, `right`, `jump`, `jump_held`, `sprint`, `crouch`) instead of the global `player.*` actions, so a host can move every peer's body, and a client can replay its own inputs for prediction, with the same code as `rusting.player_controller`. It returns the dynamic body walked into as a `PlayerShove` (WILDROOT F16).
-- `rusting asset bake-foliage <model> [--cards N] [--impostor] [--node NAME] [--tint RRGGBB] [--atlas PIXELS] [--out PATH]` bakes a tree's `MASK` or `BLEND` foliage into crossed alpha-tested cards with one RGBA atlas (4 triangles per card), and with `--impostor` a crossed-billboard impostor of the whole tree for the last LOD. It prints the source, foliage and card triangle counts. `foliage_bake::bake_foliage` exposes it to code (WILDROOT F9).
-- `rusting asset import` and `asset reimport` record every file they cook beside a model (its `.rmesh` meshes, `.lodN.rmesh` levels, `.rlod` groups and `.rtexture` textures) in the new optional `.rmeta` field `cooked`, and the report's new `meshes` list gives each mesh's triangle count and its LOD triangle counts, so a 4-million-triangle tree shows up at import time instead of in a frame-time capture (WILDROOT F1).
-- `rusting docs show api/net`, `api/net::predict`, `api/net::input`, `api/net::interpolate` and `api/procgen` list each module's public items, and every type, function, constant and type alias there has its own `api/<name>` page with its signature and docs, such as `api/PeerId`, `api/NetSession`, `api/fbm2` and `api/RandomStream`. `Smoothing::correct` now says which position to pass as `shown` (WILDROOT F17, F18, F2).
-- `rusting lint` warns `LINT_TERRAIN_CHUNKS` when a terrain draws more than 300 chunks (WILDROOT F11).
+- `GameScene::exiting()`: game code gets one last update, with no tick and `exiting()` true, when the window closes, after `scene.quit()`, and when a dedicated server gets Ctrl+C or SIGTERM (a console close on Windows), so it can write its save. `App::run_exit_update` runs it for custom loops. `save_data` already writes through a temporary file and a rename.
+- `rusting run --bench --json` reports `passes_p50_ms`, and `rusting test --json` reports `perf.render.passes_ms`: GPU milliseconds per pass, per shadow cascade, and per opaque, terrain, foliage and sky part of the scene pass. The plain `bench:` output names the three costliest passes.
+- `rusting.terrain` layers take optional `normal` (OpenGL-style normal map), `roughness` (red channel) and `tiling` (metres per repeat; 0 uses the terrain's) fields. Layers without them look as before.
+- The net join handshake carries the host's world seed: the host calls `NetSession::set_seed(scene.seed())`, a client reads `NetSession::seed()` after joining, directly or through a relay, and applies it with the new `GameScene::set_seed`. The wire protocol is now version 4, so hosts, clients and relays must all be updated together.
+- `rusting.terrain` takes a terrain-wide `tint` (linear rgb, default white) multiplied into every layer and a `roughness` (default 1) that scales every layer's roughness. Changing only these two updates the terrain material without rebuilding chunk meshes, LOD groups or layer arrays, and `GameScene::set_terrain_look(name, tint, roughness)` sets them without a trip through JSON. A material color on a terrain now tints the blended layers instead of skewing the splat weights.
+- `net::interpolate::Track` blends a remote object's plain `(tick, position)` samples for games that send their own snapshots, without a replica or `NetTransform`: `push(tick, position)` in any order, `at(tick)` with a fractional tick, `newest()`.
+- `rusting asset import --linear` (and `reimport --linear`) marks an image as data and cooks `<name>-linear.rtexture` beside it, which the `reference` field points at. A plain image in a material's normal, metallic-roughness or occlusion slot now loads as linear data, from scene files and from the Inspector. `AssetServer::load_linear_texture` and `assets::cook_linear_texture` expose both paths.
+- `rusting.foliage` takes `conform` (default false), which sets each copy on the heightfield below it so a scatter follows hills, and `layers` (default empty), terrain layer indices a copy must stand on, such as grass but not sand. Copies are placed again when the object, heightfield or terrain changes.
+- Materials take a `sway` block (`MaterialSway`: `amplitude`, `frequency`, `height`) that bends every mesh using them in the `rusting.force_field` winds at its origin, in the vertex shader, so tree crowns sway for no CPU cost. `frequency` adds gusts phased by position and `height` keeps the base rooted while the crown curves. The editor material inspector shows it, and cooked scenes move to format version 11; version 10 scenes load without sway.
+- `rusting.water` takes optional `deep_color`, `depth_fade`, `shore_foam`, `ripples` and `ripple_length`: the surface fades to the deep color by the metres of water the view crosses, draws white foam where the ground nears the surface, and lights small scrolling waves. They read the opaque scene depth, which the renderer now copies for water even with reflections off. The defaults keep the plain one-color surface.
+- glTF import accepts `KHR_texture_transform`: the offset, rotation and scale the material's textures share are folded into `TEXCOORD_0`, and textures with different transforms fail with an error naming the material instead of `Unsupported extension`.
+- `PlayerController::step(physics, body, shape, position, input, water, floor_pose, dt)` runs one fixed tick of player movement from a `PlayerInput` (`forward`, `right`, `jump`, `jump_held`, `sprint`, `crouch`) instead of the global `player.*` actions, so a host can move every peer's body, and a client can replay its own inputs for prediction, with the same code as `rusting.player_controller`. It returns the dynamic body walked into as a `PlayerShove`.
+- `rusting asset bake-foliage <model> [--cards N] [--impostor] [--node NAME] [--tint RRGGBB] [--atlas PIXELS] [--out PATH]` bakes a tree's `MASK` or `BLEND` foliage into crossed alpha-tested cards with one RGBA atlas (4 triangles per card), and with `--impostor` a crossed-billboard impostor of the whole tree for the last LOD. It prints the source, foliage and card triangle counts. `foliage_bake::bake_foliage` exposes it to code.
+- `rusting asset import` and `asset reimport` record every file they cook beside a model (its `.rmesh` meshes, `.lodN.rmesh` levels, `.rlod` groups and `.rtexture` textures) in the new optional `.rmeta` field `cooked`, and the report's new `meshes` list gives each mesh's triangle count and its LOD triangle counts, so a 4-million-triangle tree shows up at import time instead of in a frame-time capture.
+- `rusting docs show api/net`, `api/net::predict`, `api/net::input`, `api/net::interpolate` and `api/procgen` list each module's public items, and every type, function, constant and type alias there has its own `api/<name>` page with its signature and docs, such as `api/PeerId`, `api/NetSession`, `api/fbm2` and `api/RandomStream`. `Smoothing::correct` now says which position to pass as `shown`.
+- `rusting lint` warns `LINT_TERRAIN_CHUNKS` when a terrain draws more than 300 chunks.
 
 ### Changed
 
-- Cooldowns have their own namespace: `start_cooldown(name, ..)` keeps its end tick in the counter `cooldown:<name>`, so a counter called `name` is a separate value and a cooldown no longer overwrites it. Saves and scenarios load as before; a game that saved a cooldown through `save_counters` passes `cooldown:<name>` instead. Statuses keep their `<object>/<effect>` counters (WILDROOT F26).
-- Terrain layers are kept in a mipmapped texture array at full size up to 2048 px (was a 2x2 atlas of tiles cut to 512 px) and sampled with anisotropic filtering, so distant terrain shows no grid lines or moiré at layer repeats (WILDROOT F5, F6).
+- Cooldowns have their own namespace: `start_cooldown(name, ..)` keeps its end tick in the counter `cooldown:<name>`, so a counter called `name` is a separate value and a cooldown no longer overwrites it. Saves and scenarios load as before; a game that saved a cooldown through `save_counters` passes `cooldown:<name>` instead. Statuses keep their `<object>/<effect>` counters.
+- Terrain layers are kept in a mipmapped texture array at full size up to 2048 px (was a 2x2 atlas of tiles cut to 512 px) and sampled with anisotropic filtering, so distant terrain shows no grid lines or moiré at layer repeats.
 
 ### Fixed
 
-- A `"realtime": true` scenario times `NetSession::simulate` delays from each tick's planned time instead of the wall clock, so a slow `capture` frame no longer changes the tick a held message arrives on, and a copy of the scenario without its captures sees the same arrivals (WILDROOT F22).
-- `rusting asset reimport` of a glTF recooks its `.rtexture` files next to the project copy, not only its `.rmesh` files, so a changed source texture shows. Reimport without `--from` keeps a project copy that was edited after the last import instead of overwriting it with the recorded original, warns `ASSET_EDITED_COPY`, and records the copy as the new original (WILDROOT F24).
+- A `"realtime": true` scenario times `NetSession::simulate` delays from each tick's planned time instead of the wall clock, so a slow `capture` frame no longer changes the tick a held message arrives on, and a copy of the scenario without its captures sees the same arrivals.
+- `rusting asset reimport` of a glTF recooks its `.rtexture` files next to the project copy, not only its `.rmesh` files, so a changed source texture shows. Reimport without `--from` keeps a project copy that was edited after the last import instead of overwriting it with the recorded original, warns `ASSET_EDITED_COPY`, and records the copy as the new original.
 - The engine builds for Windows again: a zip permission literal had no integer type there.
-- Fixed-tick code (a game's `tick` function and every `FixedUpdate` system) sees `FrameTime::delta` equal to `fixed_delta`, so code that steps movement by `delta_seconds()` in a tick moves at the same speed whatever the frame rate. `Update` still sees the frame's time (WILDROOT F19).
-- Terrain: the one-pixel vertical seam at the screen centre is gone. The atlas cropped each layer to 94% of its image, so every texture repeat drew a seam, and a camera at a round coordinate looking down an axis put one at the screen centre (WILDROOT F14).
-- Terrain: layer `texture`, `normal` and `roughness` paths are relative to the scene file, like every other scene asset path. Paths relative to the project root still load, with a deprecation warning. `rusting lint` and `validate` report a missing layer image (`SCENE_MISSING_ASSET`) and a project-root path (`SCENE_TERRAIN_ROOT_PATH`), and a run logs once per path when a layer image fails to load instead of painting it white silently (WILDROOT F4).
+- Fixed-tick code (a game's `tick` function and every `FixedUpdate` system) sees `FrameTime::delta` equal to `fixed_delta`, so code that steps movement by `delta_seconds()` in a tick moves at the same speed whatever the frame rate. `Update` still sees the frame's time.
+- Terrain: the one-pixel vertical seam at the screen centre is gone. The atlas cropped each layer to 94% of its image, so every texture repeat drew a seam, and a camera at a round coordinate looking down an axis put one at the screen centre.
+- Terrain: layer `texture`, `normal` and `roughness` paths are relative to the scene file, like every other scene asset path. Paths relative to the project root still load, with a deprecation warning. `rusting lint` and `validate` report a missing layer image (`SCENE_MISSING_ASSET`) and a project-root path (`SCENE_TERRAIN_ROOT_PATH`), and a run logs once per path when a layer image fails to load instead of painting it white silently.
 
 ### Performance
 
-- Foliage: wind lean of `rusting.foliage` copies runs in the scene and shadow vertex shaders instead of on the CPU, so a wind field no longer re-uploads every copy's transform each frame. `Custom` force fields no longer lean foliage (WILDROOT F13).
-- Shadows: each cascade draws only the casters inside it, at the finest LOD level any of them shows on screen, instead of every caster at full detail. WILDROOT's densest forest went from 13.2 ms to 2.4 ms of shadow GPU time, and from 25.8 ms to 17.1 ms per frame (WILDROOT F15).
-- Terrain: `rusting.terrain` `chunk_cells` 0, the new default, picks the chunk size from the heightfield so a terrain makes at most about 150 chunks (a 1501 x 1501 island draws 144 instead of 2,209); an explicit size still wins (WILDROOT F11).
-- CPU physics: `TriangleMesh` and `Heightfield` colliders test only the triangles under the other body's bounds through the mesh's box tree; one ball on a 1501 x 1501 heightfield steps in 0.05 ms instead of 40 ms (WILDROOT F10).
+- Foliage: wind lean of `rusting.foliage` copies runs in the scene and shadow vertex shaders instead of on the CPU, so a wind field no longer re-uploads every copy's transform each frame. `Custom` force fields no longer lean foliage.
+- Shadows: each cascade draws only the casters inside it, at the finest LOD level any of them shows on screen, instead of every caster at full detail. A dense test forest went from 13.2 ms to 2.4 ms of shadow GPU time, and from 25.8 ms to 17.1 ms per frame.
+- Terrain: `rusting.terrain` `chunk_cells` 0, the new default, picks the chunk size from the heightfield so a terrain makes at most about 150 chunks (a 1501 x 1501 island draws 144 instead of 2,209); an explicit size still wins.
+- CPU physics: `TriangleMesh` and `Heightfield` colliders test only the triangles under the other body's bounds through the mesh's box tree; one ball on a 1501 x 1501 heightfield steps in 0.05 ms instead of 40 ms.
 
 ## [2.5.0] - 2026-10-12
 
