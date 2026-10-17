@@ -421,7 +421,7 @@ known issue noted in its test.
   Split into M3a-M3h; each one adds a mode and its measured numbers. The
   baselines in `benchmarks/` stay with the owner (see M1).
   - [x] **M3a** Night street: render_bench `--lights N`.
-  - [ ] **M3b** City.
+  - [x] **M3b** City.
   - [ ] **M3c** Effects (particles, transparent instances, skinned).
   - [ ] **M3d** High with a `LightProbeGrid` (R1).
   - [ ] **M3e** 50K particles plus a heightfield with blockers (S3).
@@ -429,6 +429,7 @@ known issue noted in its test.
   - [ ] **M3g** Editor timing test on a generated 10K-entity scene.
   - [ ] **M3h** Load test: 50 textures, 200 prefab instances.
   - M3a Done: `RenderBenchmarkExtras::lights` (render_bench `--lights N`, report field `lights`) adds N lights on a grid 3 m up over the 72 m floor, alternating point lights and spots facing down; the first 8 points and 4 spots ask for shadows (the frame still shadows one light, and the sun wins). The `--bears 50000` mode already existed. `render_bench eco --lights N --repeat 3`, a game on the GPU (36-95% busy) in every set, medians, spread 1-2%: N=0 (`target/perf-loop/m3a-lights0.*`) frame 5.13 ms, GPU 3.49, Scene 1.51, prepare 0.10, cluster upload 67 KB a frame, 0 dropped lights. N=256: frame 9.37 ms, GPU 7.10, Scene 5.01 (3.3x), prepare 0.27 (2.6x), cluster upload 375 KB a frame (5.6x), 25 lights dropped over the Eco budget of 256. N=500: frame 9.28 ms, Scene 4.86, 269 dropped, so the budget caps the cost. The Scene pass grows about 14 us per clustered light. Test: `extra_lights_alternate_points_and_spots_with_few_shadows` (151 points, 150 spots, 8 and 4 shadowed for N=301). Candidate for sweep 3: Scene light loop cost and the per-frame cluster upload of an unchanged light set. Full check passed (2686 tests).
+  - M3b Done: `RenderBenchmarkExtras::city` (render_bench `--city N`, report field `city`) spawns N static buildings in blocks of 5 by 5 lots with 8 m streets. `render_benchmark_city_assets` gives 1000 building meshes, each a scaled cylinder with a box LOD level from 60 m, 200 materials and 64 1024x1024 facade textures at 10K buildings (fewer below). Building `i` uses mesh `i % 1000` and material `i % 200`, so 1000 mesh-material pairs. With a city the camera walks a square of streets at 1.7 m, facing the way it goes (`render_benchmark_city_camera`, closed). The optional 100K-instance mode is not added; `--city 100000` gives 100K buildings over the same 1000 meshes. `render_bench eco --city N --repeat 3`, a game on the GPU (39-100% busy), medians: N=0 (`target/perf-loop/m3b-city0.*`) frame 4.75 ms, CPU 0.60, GPU 3.18, record 0.22 ms, 13 draws, 1079 visible instances, GPU memory 113 MB. N=10000 (spread 17%): frame 39.15 ms, CPU 23.46, GPU 12.75 (Scene 6.61, Shadow 0.14), record 22.40 ms, 2214 draws, 5989 visible instances, 178K triangles, GPU memory 502 MB, asset upload 284 MB on the first frames, instance upload 27.5 MB over the run (46 KB a frame for static buildings). About 10 us of CPU record per draw: candidate for the next sweep. Occlusion barely helps: 60% of buildings stay visible from street level. Test: `city_shares_lod_meshes_and_textures_and_its_streets_are_clear` (600 buildings: 60 meshes with LOD groups, 12 materials, 3 textures; closed walk at eye height that never enters a lot). Full check passed (2689 tests).
 - [x] **M4 Bisect the GPU physics floor.** Done in round 2 (bisect of 8
   history points plus 3 experiments, render_bench Eco, medians of 5).
   - `5d9f7b4` (v1.4.0) made `sim_recip`, `sim_rsqrt` and `sim_sqrt`
@@ -1372,3 +1373,4 @@ pays nothing.
 - 2026-10-17 03:40 P2 in part (contact pass skips other-cell slot entries before loading them: `contacts` at 100K 223.67 to 161.16 ms, -28%); blocked on the 30% gate after 3 attempts; commit follows b962a7a; next sweep 4.
 - 2026-10-17 04:20 Discovery sweep 4 (benchmarks, Nsight on 100K falling, audit of E1-E21): every hot spot maps to N1-N4, N6, N7 or R13; no new P item; next P3.
 - 2026-10-17 05:05 P3 done (oversized bodies split over up to 64 workgroups plus a reduce pass: `oversized` at 100K 27.57 to 2.85 ms, -90%); full check passed; commit follows 6a93768; next M3b.
+- 2026-10-17 05:35 M3b done (render_bench `--city N`: 10K buildings, Eco frame 4.75 to 39.15 ms, CPU record 22.4 ms for 2214 draws); full check passed; commit follows 458a458; next M3c.

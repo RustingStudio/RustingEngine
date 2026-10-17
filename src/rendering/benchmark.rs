@@ -26,10 +26,11 @@ use super::scene_renderer::{SceneRenderOptions, SceneRenderer};
 use super::swapchain::OFFSCREEN_COLOR_FORMAT;
 use crate::assets::{AssetPlugin, AssetServer};
 use crate::runtime::{
-    render_benchmark_camera, spawn_render_benchmark,
-    spawn_render_benchmark_extras, update_render_benchmark_bears, App,
-    CpuFrameTimings, HybridPhysicsPlugin, PhysicsBody, QualityProfile,
-    RenderBenchmarkExtras, RenderExtractPlugin, RenderSettings, RenderWorld,
+    render_benchmark_camera, render_benchmark_city_camera,
+    spawn_render_benchmark, spawn_render_benchmark_extras,
+    update_render_benchmark_bears, App, CpuFrameTimings, HybridPhysicsPlugin,
+    PhysicsBody, QualityProfile, RenderBenchmarkExtras, RenderExtractPlugin,
+    RenderSettings, RenderWorld,
 };
 use crate::Transform;
 
@@ -131,6 +132,8 @@ pub struct RenderBenchmarkReport {
     pub without_bodies: bool,
     #[serde(default)]
     pub lights: usize,
+    #[serde(default)]
+    pub city: usize,
     /// Most draws and triangles of the camera-screen feeds in one frame;
     /// `draws` and `triangles` leave them out.
     #[serde(default)]
@@ -168,6 +171,7 @@ impl RenderBenchmarkReport {
             screen_every: self.screen_every,
             without_bodies: self.without_bodies,
             lights: self.lights,
+            city: self.city,
         }
     }
 
@@ -449,6 +453,7 @@ pub fn run_render_benchmark_with(
         screen_every: extras.screen_every,
         without_bodies: extras.without_bodies,
         lights: extras.lights,
+        city: extras.city,
         ..RenderBenchmarkReport::default()
     };
     let mut frame_times = Vec::with_capacity(frames as usize);
@@ -463,7 +468,11 @@ pub fn run_render_benchmark_with(
         renderer.take_completed_physics_states();
         renderer.take_physics_events_lost();
         *app.world_mut().get_mut::<Transform>(camera).unwrap() =
-            render_benchmark_camera(frame);
+            if extras.city > 0 {
+                render_benchmark_city_camera(extras.city, frame)
+            } else {
+                render_benchmark_camera(frame)
+            };
         let bears_start = Instant::now();
         update_render_benchmark_bears(app.world_mut(), &bears, extras, frame);
         let bears_time = bears_start.elapsed();
