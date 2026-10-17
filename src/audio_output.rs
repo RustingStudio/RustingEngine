@@ -257,6 +257,16 @@ pub struct AudioOutput<B: kira::backend::Backend = kira::DefaultBackend> {
         std::path::PathBuf,
         kira::sound::static_sound::StaticSoundData,
     >,
+    /// Clips decoding on the asset pool, and the decodes that finished.
+    decoding: std::collections::HashSet<std::path::PathBuf>,
+    decoded: std::sync::Arc<
+        std::sync::Mutex<
+            Vec<(
+                std::path::PathBuf,
+                kira::sound::static_sound::StaticSoundData,
+            )>,
+        >,
+    >,
     voices: std::collections::BTreeMap<u64, Voice>,
     buses: std::collections::BTreeMap<String, Bus>,
     /// Ear position and unit right vector.
@@ -375,6 +385,8 @@ where
         Ok(Self {
             manager,
             clips: Default::default(),
+            decoding: Default::default(),
+            decoded: Default::default(),
             voices: Default::default(),
             buses: [(String::new(), main)].into_iter().collect(),
             listener: ([0.0; 3], [1.0, 0.0, 0.0]),
@@ -519,10 +531,46 @@ where
         delay: Duration,
     ) {
         let path = assets.join(&clip);
+        let finished = std::mem::take(
+            &mut *self
+                .decoded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        self.clips.extend(finished);
+        let len = crate::assets::file_len(&path);
+        let cached = self.clips.contains_key(&path);
+        // A window mixer streams a clip's first play while the asset pool
+        // decodes it for the next one, so the frame does not wait on the
+        // decode (30 ms for a minute of MP3 or Vorbis).
         let streamed = !sound.reverse
             && self.stream_over.is_some_and(|limit| {
-                crate::assets::file_len(&path).is_some_and(|len| len > limit)
+                len.is_some_and(|len| len > limit || !cached)
             });
+        let whole = len
+            .zip(self.stream_over)
+            .is_some_and(|(len, limit)| len <= limit);
+        if streamed && whole && self.decoding.insert(path.clone()) {
+            let (decoded, path) = (self.decoded.clone(), path.clone());
+            crate::assets::spawn_on_asset_pool(move || {
+                // A clip that fails to decode keeps streaming.
+                let Ok(data) = crate::assets::read_file(&path)
+                    .map_err(|error| error.to_string())
+                    .and_then(|bytes| {
+                        kira::sound::static_sound::StaticSoundData::from_cursor(
+                            std::io::Cursor::new(bytes),
+                        )
+                        .map_err(|error| error.to_string())
+                    })
+                else {
+                    return;
+                };
+                decoded
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((path, data));
+            });
+        }
         if !streamed && !self.clips.contains_key(&path) {
             let loaded = match crate::sfx::clip(&clip) {
                 Some(samples) => Ok(builtin_clip(&samples)),
@@ -1122,6 +1170,34 @@ mod tests {
         let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(peak > 0.05, "silent: {peak}");
         assert_eq!(mixer.playing()[0].clip, "sfx:coin 7");
+    }
+
+    #[test]
+    fn a_first_play_streams_while_the_clip_decodes_for_the_next() {
+        let directory = std::env::temp_dir()
+            .join(format!("rusting-first-play-{}", uuid::Uuid::new_v4()));
+        write_wav(&directory.join("beep.wav"), &[0.5; 9600]).unwrap();
+        let mut mixer =
+            OfflineMixer::offline_streaming(STREAM_OVER_BYTES).unwrap();
+        let play = |mixer: &mut OfflineMixer| {
+            let mut queue = AudioQueue::default();
+            queue.play("beep.wav", &Sound::default(), 0);
+            for command in queue.drain() {
+                mixer.run(&directory, command, |_| Duration::ZERO);
+            }
+            mixer.playing().last().unwrap().streamed
+        };
+        assert!(play(&mut mixer), "the first play streams");
+        let mut whole = false;
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(5));
+            if !play(&mut mixer) {
+                whole = true;
+                break;
+            }
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(whole, "a later play uses the decoded clip");
     }
 
     #[test]

@@ -705,13 +705,37 @@ known issue noted in its test.
   108.5 to 3.0 ms). Before, one tick waited for the whole burst. The idle
   p99 stayed about 1.4 ms. The 50 loads take 118 to 156 ms (median) on the
   smaller pool. Test: `async_loads_run_off_the_global_rayon_pool`.
-- [ ] **U10 Clip decode off the main thread, and a lock-free meter.**
+- [x] **U10 Clip decode off the main thread, and a lock-free meter.** (split; see U10a-U10c)
   `audio_output.rs:512-545` decodes the whole clip on first play, which
   hitches 10-100 ms for long clips. Streaming plays also stat the file on
   every play. The `Meter` effect (`:116-135`) locks a Mutex in the audio
   callback that the main thread also locks. Decode at scene load or on a
   worker, cache the stream-or-static choice per path, and store peak and RMS
   as `AtomicU32` bits.
+  - Split: U10a moves the first-play decode off the main thread; U10b
+    caches the stream-or-static choice; U10c makes the meter lock-free.
+  - [x] **U10a First-play decode off the main thread.** Done: on a window
+    mixer (`stream_over` set), `play` (`audio_output.rs`) streams a clip
+    that is not decoded yet and decodes it on the asset pool
+    (`assets::spawn_on_asset_pool`, the X4 pool) for the next play. A clip
+    that fails to decode keeps streaming. The offline mixer and reversed
+    sounds still decode on the spot, so scenario mixes and golden audio are
+    unchanged. A first play now starts as a streamed sound, which begins
+    once kira's decoder thread fills a buffer. Bench (temporary release
+    test, removed): first `run` of a `Play` for a 60 s clip, 3 runs, 2
+    mixers per clip each: 961 KB MP3 31.1-35.1 ms (median 33.9) to
+    0.07-8.67 ms (median 0.25; the 8.67 ms was the first symphonia use in
+    the process); 572 KB Vorbis 30.3-33.7 ms (median 33.2) to 1.14-1.66 ms
+    (median 1.2). Test:
+    `a_first_play_streams_while_the_clip_decodes_for_the_next`. Full check
+    passed (2729 tests).
+  - [-] **U10b Cache the stream-or-static choice.** Blocked: gain under the
+    noise. A repeat play, `file_len` stat included, took 0.01 ms in the
+    U10a bench.
+  - [-] **U10c Lock-free meter.** Blocked: gain under the noise. Only
+    `buses()` reads the meter, and only scenarios call it, on the offline
+    mixer's own thread. A running game never locks the meter outside the
+    audio callback, so the lock has no contention to remove.
 - [ ] **U6 Follow targets resolved once.** HUD follow (`game_feel.rs`,
   about `:2740`) and `follow_cameras_2d` (`two_d.rs:963-990`) find the
   target by a linear name scan every frame. Cache the Entity, and re-resolve
@@ -1565,3 +1589,4 @@ test code) found no per-frame allocation or scan.
 - 12:19 T9 done (shared Cargo build dir per engine version: a second new project's first run 118-132 s to 1.9 s, `target/` 1.9 GB to 46 MB; the 7.1 s scene-edit rebuild did not reproduce); full check passed (2723 tests); 2 items since sweep 6; next T8.
 - 12:58 T8 split into T8a-T8c; T8a done (cook skipped on an unchanged project: cook 140 to 1 ms, warm `run --ticks 1` 462 to 312 ms at 10K entities); T8b blocked (owner decision, CLI output change), T8c blocked (120 ms cargo no-op, would redo Cargo's freshness check); full check passed (2725 tests); 3 items since sweep 6; next X4.
 - 13:45 X4 done (asset loads on their own 2-4 thread pool: tick p99 during 50 texture loads 108.5 to 3.0 ms); full check passed (2727 tests); 4 items since sweep 6; next U10.
+- 14:10 U10 split into U10a-U10c; U10a done (first play of a 60 s clip streams while the asset pool decodes it: 33.9 to 0.25 ms MP3, 33.2 to 1.2 ms Vorbis); U10b and U10c blocked (gain under the noise); full check passed (2729 tests); 5 items since sweep 6; next discovery sweep 7.
