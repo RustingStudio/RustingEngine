@@ -8,6 +8,7 @@
 //! in and out so culling and shadow distance see changing work.
 
 use std::f32::consts::TAU;
+use std::sync::Arc;
 
 use bevy_ecs::prelude::{Entity, World};
 
@@ -19,9 +20,10 @@ use super::{
     SimulationClass, Visibility,
 };
 use crate::assets::{
-    procedural_primitive_mesh, procedural_sphere_mesh, AssetServer, Handle,
-    LodGroupAsset, LodLevel, LodMetric, MaterialAsset, MeshAsset,
-    PrimitiveShape, TextureAsset, TextureColorSpace, TextureSampler,
+    procedural_primitive_mesh, procedural_sphere_mesh, AlphaMode, AssetServer,
+    Handle, LodGroupAsset, LodLevel, LodMetric, MaterialAsset, MeshAsset,
+    MorphTargets, PrimitiveShape, SkinWeights, TextureAsset, TextureColorSpace,
+    TextureSampler,
 };
 use crate::Transform;
 
@@ -227,7 +229,17 @@ pub struct RenderBenchmarkExtras {
     /// [`render_benchmark_city_assets`]. The camera then walks a square of
     /// streets ([`render_benchmark_city_camera`]) instead of orbiting.
     pub city: usize,
+    /// Effects round the centre: [`RENDER_BENCHMARK_EFFECTS`] GPU
+    /// particles in alpha and additive emitters, see-through spheres, and
+    /// skinned characters bending on the GPU.
+    pub effects: bool,
 }
+
+/// GPU particles, blended instances and skinned characters of the effects
+/// mode, and the emitters the particles share.
+pub const RENDER_BENCHMARK_EFFECTS: [usize; 3] = [50_000, 2_000, 300];
+/// Emitters sharing the effects mode's particles.
+pub const RENDER_BENCHMARK_EFFECT_EMITTERS: usize = 20;
 
 /// Building meshes (each with a LOD group), materials and 1024x1024
 /// textures of a city of `buildings`: 1000, 200 and 64 from 10,000
@@ -406,6 +418,171 @@ fn spawn_city(world: &mut World, buildings: usize) {
     }
 }
 
+/// Name of skinned character `index` of the effects mode.
+#[must_use]
+pub fn render_benchmark_character(index: usize) -> String {
+    format!("Benchmark Character {index}")
+}
+
+fn spawn_effects(world: &mut World) {
+    let [particles, blended, characters] = RENDER_BENCHMARK_EFFECTS;
+    world.insert_resource(super::GpuSkinning);
+    let (sphere, glass, body, skin) = {
+        let mut assets =
+            world.get_resource_or_insert_with(AssetServer::default);
+        let sphere = assets.meshes.insert(procedural_sphere_mesh(8));
+        let glass: Vec<_> = (0..4)
+            .map(|index| {
+                let mut color = [0.5, 0.7, 0.9, 0.35];
+                color[index % 3] = 1.0;
+                assets.materials.insert(MaterialAsset {
+                    name: format!("Benchmark Glass {index}"),
+                    alpha_mode: AlphaMode::Blend,
+                    base_color: color,
+                    roughness: 0.1,
+                    ..MaterialAsset::default()
+                })
+            })
+            .collect();
+        // A 1.8 m capsule-like column bent at the hips: the lower half
+        // follows the hip joint, the upper half blends into the spine.
+        let body = scaled_mesh(
+            &procedural_primitive_mesh(PrimitiveShape::Cylinder),
+            [0.4, 1.8, 0.4],
+        );
+        let weights = SkinWeights {
+            joints: vec![[0, 1, 0, 0]; body.vertices.len()],
+            weights: body
+                .vertices
+                .iter()
+                .map(|vertex| {
+                    let up = (vertex.position[1] / 0.9).clamp(0.0, 1.0);
+                    [1.0 - up, up, 0.0, 0.0]
+                })
+                .collect(),
+        };
+        let body = assets.meshes.insert(body);
+        // Stands in for the `.rskin` file glTF import cooks.
+        assets.deformers.cooked.insert(
+            body.key(),
+            Arc::new((Some(weights), MorphTargets::default())),
+        );
+        let skin = assets.materials.insert(MaterialAsset {
+            name: "Benchmark Character".into(),
+            base_color: [0.8, 0.5, 0.4, 1.0],
+            roughness: 0.6,
+            ..MaterialAsset::default()
+        });
+        (sphere, glass, body, skin)
+    };
+    let per_emitter = (particles / RENDER_BENCHMARK_EFFECT_EMITTERS) as u32;
+    for index in 0..RENDER_BENCHMARK_EFFECT_EMITTERS {
+        let angle =
+            TAU * index as f32 / RENDER_BENCHMARK_EFFECT_EMITTERS as f32;
+        let additive = index % 2 == 1;
+        world.spawn((
+            Name(format!("Benchmark Emitter {index}")),
+            Transform {
+                position: [10.0 * angle.sin(), 1.0, 10.0 * angle.cos()],
+                ..Transform::default()
+            },
+            super::ParticleEmitter {
+                // Full from the first frame and kept full: lifetime times
+                // rate is the cap.
+                rate: per_emitter as f32 / 2.5,
+                max_particles: per_emitter,
+                prewarm: true,
+                lifetime: [2.0, 3.0],
+                speed: [1.0, 3.0],
+                size: [0.1, 0.2],
+                spread: 0.5,
+                gravity: 1.0,
+                emissive: if additive { 2.0 } else { 1.0 },
+                blend: if additive {
+                    super::ParticleBlend::Additive
+                } else {
+                    super::ParticleBlend::Alpha
+                },
+                simulation: super::ParticleSimulation::Gpu,
+                ..super::ParticleEmitter::default()
+            },
+            super::ParticleSystem::default(),
+        ));
+    }
+    let side = (blended as f32).sqrt().ceil() as usize;
+    for index in 0..blended {
+        let [x, z] = grid(index, side, 0.5);
+        world.spawn((
+            Name(format!("Benchmark Glass {index}")),
+            Transform {
+                position: [x, 6.0 + 0.5 * (index % 3) as f32, z],
+                scale: [0.3; 3],
+                ..Transform::default()
+            },
+            MeshRenderer {
+                mesh: sphere,
+                material: glass[index % glass.len()],
+                cast_shadows: false,
+                receive_shadows: true,
+            },
+            Visibility::default(),
+        ));
+    }
+    let bend = |angle: f32, time: f32| super::Keyframe {
+        time,
+        value: vec![0.0, 0.0, angle],
+    };
+    let animation = super::Animation {
+        clips: vec![super::AnimationClip {
+            name: "bend".into(),
+            duration: 1.0,
+            repeat: super::TweenRepeat::Loop,
+            tracks: vec![super::AnimationTrack {
+                target: "Hip/Spine".into(),
+                property: super::AnimationProperty::Rotation,
+                keys: vec![bend(-0.4, 0.0), bend(0.4, 0.5), bend(-0.4, 1.0)],
+                ..super::AnimationTrack::default()
+            }],
+            ..super::AnimationClip::default()
+        }],
+        autoplay: "bend".into(),
+        ..super::Animation::default()
+    };
+    let side = (characters as f32).sqrt().ceil() as usize;
+    for index in 0..characters {
+        let [x, z] = grid(index, side, 1.2);
+        let character = world
+            .spawn((
+                Name(render_benchmark_character(index)),
+                Transform {
+                    position: [x, 0.9, z],
+                    ..Transform::default()
+                },
+                MeshRenderer {
+                    mesh: body,
+                    material: skin,
+                    cast_shadows: true,
+                    receive_shadows: true,
+                },
+                Visibility::default(),
+                super::Skin {
+                    joints: vec!["Hip".into(), "Hip/Spine".into()],
+                    inverse_bind: Vec::new(),
+                },
+                animation.clone(),
+            ))
+            .id();
+        let hip = world.spawn((Name("Hip".into()), Transform::default())).id();
+        let spine = world
+            .spawn((Name("Spine".into()), Transform::default()))
+            .id();
+        for (child, parent) in [(hip, character), (spine, hip)] {
+            super::hierarchy::set_parent(world, child, parent)
+                .expect("fresh entities have no parent");
+        }
+    }
+}
+
 /// Street-level camera at `frame` of the city path: once round a square of
 /// streets in [`RENDER_BENCHMARK_FRAMES`] frames, facing the way it walks,
 /// so buildings hide most of the city. The path is closed.
@@ -563,6 +740,9 @@ pub fn spawn_render_benchmark_extras(
         }
     }
     spawn_city(world, extras.city);
+    if extras.effects {
+        spawn_effects(world);
+    }
     let side = (extras.bears as f32).sqrt().ceil() as usize;
     (0..extras.bears)
         .map(|index| {
@@ -758,5 +938,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn effects_fill_gpu_emitters_and_skin_animated_characters() {
+        let mut app = super::super::App::new();
+        app.add_plugin(super::super::HybridPhysicsPlugin).unwrap();
+        app.add_plugin(super::super::RenderExtractPlugin).unwrap();
+        spawn_render_benchmark_extras(
+            app.world_mut(),
+            RenderBenchmarkExtras {
+                effects: true,
+                ..RenderBenchmarkExtras::default()
+            },
+        );
+        let [particles, blended, characters] = RENDER_BENCHMARK_EFFECTS;
+        let world = app.world_mut();
+        let emitters: Vec<_> = world
+            .query::<&super::super::ParticleEmitter>()
+            .iter(world)
+            .map(|emitter| (emitter.max_particles, emitter.simulation))
+            .collect();
+        assert_eq!(emitters.len(), RENDER_BENCHMARK_EFFECT_EMITTERS);
+        let total: u32 = emitters.iter().map(|(max, _)| max).sum();
+        assert_eq!(total as usize, particles);
+        assert!(emitters.iter().all(|(_, simulation)| {
+            *simulation == super::super::ParticleSimulation::Gpu
+        }));
+        let materials: Vec<_> = world
+            .query::<&MeshRenderer>()
+            .iter(world)
+            .map(|renderer| renderer.material)
+            .collect();
+        let assets = world.resource::<AssetServer>();
+        let see_through = materials
+            .iter()
+            .filter(|&&material| {
+                assets.materials.get(material).unwrap().alpha_mode
+                    == AlphaMode::Blend
+            })
+            .count();
+        assert_eq!(see_through, blended);
+        // A few fixed ticks play the clip and bend the GPU-skinned copies.
+        let tick = std::time::Duration::from_secs_f64(1.0 / 60.0);
+        for _ in 0..10 {
+            app.update(tick).unwrap();
+        }
+        let jobs = super::super::skin_jobs(app.world_mut());
+        assert_eq!(jobs.len(), characters);
+        let bent = jobs[0].matrices[1];
+        assert_ne!(bent, jobs[0].matrices[0], "the spine bends off the hip");
     }
 }
