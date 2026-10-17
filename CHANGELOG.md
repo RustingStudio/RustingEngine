@@ -6,6 +6,7 @@
 
 - The slow-motion warning also prints when frames keep hitting the fixed-step cap while the CPU steps are fast, as in a GPU-bound scene with 100K bodies.
 - Scenes with many point and spot lights render faster: the GPU skips lights that cannot reach a pixel (256 lights: scene pass about 29% faster).
+- GPU physics finds contacts faster in crowded scenes (100,000 falling cubes: contact pass 224 to 161 ms a frame).
 - Camera screens upload moving objects once per frame instead of once per screen (6 screens over 5000 bears: 9.3 to 2.2 MB a frame).
 
 ## [2.5.7] - 2026-10-16

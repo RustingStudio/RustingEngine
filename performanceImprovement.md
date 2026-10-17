@@ -1178,7 +1178,7 @@ physics_suite matches sweep 1. No Nsight run: the worst case is GPU-bound
 and the M2ia parts already split it per dispatch. Counters are unchanged
 from sweep 1 (Eco 13 draws, 142,768 triangles; High 23 draws).
 
-- [ ] **P2 The GPU contact pass costs 6 ms per round at 100K bodies.**
+- [-] **P2 The GPU contact pass costs 6 ms per round at 100K bodies.**
   - The problem: `physics_contacts.comp` (contact `main`) visits 27
     neighbour hash slots per body, dedupes them through a `uint visited[27]`
     array (up to 351 compares, likely in local memory), and the table has
@@ -1197,6 +1197,28 @@ from sweep 1 (Eco 13 draws, 142,768 triangles; High 23 draws).
     body within `contact_hash_budget` (100K bodies: 1M cells, 68 MB).
   - Gate: `contacts` at 100K falls at least 30% (M2ia part, median of 3);
     the bit-identical physics guards pass unchanged.
+  - Done (in part): `touch_in_cell` now skips a slot entry filed from a
+    cell other than the scanned one before `touch` loads its state and
+    shape, and the `visited` dedupe is gone, so a slot two neighbour cells
+    share is scanned once for each. No contact is lost: a skipped body in a
+    neighbour cell is touched when that cell is scanned, and any other is
+    more than one cell away, while a non-oversized body is at most one cell
+    wide. Overflowed bodies still go through the fallback list.
+    `RUSTING_PERF=1 RUSTING_QUIT_AFTER_MS=45000 physics_bench falling 100000`,
+    median of 3 (`target/perf-loop/p2-*.out`): `contacts` 223.67 to
+    161.16 ms per frame (-28%, `strata` kernels on the GPU), and in 3
+    alternating pairs with the GPU 95-100% busy 246.94 to 180.87 ms (-27%).
+    `Physics` 262.67 to 201.36 ms. Hash collisions still count the skipped
+    entries (88.8M to 88.9M a frame, as each shared slot is now counted per
+    cell). No new test: the gain is time only, and the bit-identical
+    physics guards and contact tests pass unchanged. Full check passed
+    (2687 tests).
+  - Tried and dropped: the dedupe removal alone (230 ms, no gain); 8 cells
+    per body (`contacts` 1014 ms and `grid` 46 ms, while hash collisions
+    fell only 20%); an integer finalizer in `hash_cell` (collisions up to
+    101M, 273 ms).
+  - Blocked: the gate's -30% is not met; three attempts gave at most -28%.
+    No stash: the -28% change is committed.
 
 - [ ] **P3 One workgroup per oversized body serialises its tests.**
   - The problem: `OVERSIZED_PASS` (`physics_contacts.comp`) gives each
@@ -1298,3 +1320,4 @@ of `post_effects.rs` found only `Arc` clones.
 - 2026-10-17 01:35 P4 split into P4a-P4b; P4a done (feed uploads counted: 7.75 MB a frame for 6 feeds against 1.53 MB in the main view), commit follows a15ff8b; next P4b.
 - 2026-10-17 02:05 P4b done (feeds share the moved-instance upload: feed upload 7.75 to 2.13 MB a frame, `screens` 3.07 to 2.71 ms); P4 blocked on the 25% gate (owner decision on shared shadows); commit follows c984bb5; next P1.
 - 2026-10-17 02:35 P1 done (GPU-cull counters: a zero wait on the signaled fence releases the readback; 10K perf lines 16/18 `triangles 0` to 0/20), commit follows dcaf617; next P2.
+- 2026-10-17 03:40 P2 in part (contact pass skips other-cell slot entries before loading them: `contacts` at 100K 223.67 to 161.16 ms, -28%); blocked on the 30% gate after 3 attempts; commit follows b962a7a; next sweep 4.

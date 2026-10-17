@@ -177,8 +177,14 @@ void touch(uint other_index) {
     change_down = min(change_down, shared_change);
 }
 
+// A body filed in this slot from another cell is skipped: if its cell is a
+// neighbour too, the scan of that cell touches it; otherwise it is over a
+// cell away, and a cell is at least two bounding radii wide.
 void touch_in_cell(uint other_index, ivec3 cell) {
-    if (cell_of(snapshot.data[other_index].model[3].xyz) != cell) hash_collisions++;
+    if (cell_of(snapshot.data[other_index].model[3].xyz) != cell) {
+        hash_collisions++;
+        return;
+    }
     touch(other_index);
 }
 
@@ -287,17 +293,12 @@ void main() {
         // OVERSIZED_PASS moves this body.
         if (oversized(own_shape)) return;
         ivec3 cell = cell_of(own.model[3].xyz);
-        uint visited[27];
-        uint visited_count = 0u;
+        // Two neighbour cells can share a hash; the slot is scanned once for
+        // each, and each scan touches only its own cell's bodies.
         for (int z = -1; z <= 1; z++) {
             for (int y = -1; y <= 1; y++) {
                 for (int x = -1; x <= 1; x++) {
                     uint hash = hash_cell(cell + ivec3(x, y, z));
-                    // Two neighbour cells can share a hash; visit it once.
-                    bool seen = false;
-                    for (uint index = 0u; index < visited_count; index++) seen = seen || visited[index] == hash;
-                    if (seen) continue;
-                    visited[visited_count++] = hash;
                     uint count = min(grid_counts.data[hash], CELL_SLOTS);
                     for (uint entry = 0u; entry < count; entry++) touch_in_cell(grid_slots.data[hash * CELL_SLOTS + entry], cell + ivec3(x, y, z));
                 }
