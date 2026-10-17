@@ -26,7 +26,7 @@ one item per commit, and record before/after numbers next to the checkbox.
   bit-identical, except where an item says it deliberately re-records them
   once (S5).
 - Bit-identical guards for simulation work:
-  - `regression_scenes_repeat_their_recorded_results` (physics_suite)
+  - the `physics_suite::tests::regression_*` tests (one per scene since T13)
   - `cpu_physics_is_deterministic_and_ignores_gpu_bodies`
   - `cpu_physics_matches_bit_for_bit_whatever_the_render_frame_rate`
   - `broad_phase_finds_the_same_pairs_as_testing_every_pair`
@@ -723,10 +723,11 @@ known issue noted in its test.
   and consider `[profile.dev] opt-level = 1`. This is a build-setting
   change, so the owner decides. Verify: `cargo test --workspace` wall time
   and a debug editor frame.
-- [ ] **T13 Split the 191 s test.** `regression_scenes_repeat_their_recorded_results`
+- [x] **T13 Split the 191 s test.** `regression_scenes_repeat_their_recorded_results`
   (`runtime/physics_suite.rs:977`) runs 8 scenes twice each, one after
   another, and takes 191 s of the 209 s library suite. Make one test per
   scene so libtest runs them in parallel. The recorded values stay the same.
+  - T13 Done: the loop is now `repeats_its_recorded_result` plus one test per scene (`regression_joint_chain`, `regression_articulated_chain`, `regression_character_stairs`, `regression_vehicle_stress`, `regression_ragdoll_pile`, `regression_buoyancy_sort`, `regression_sheet_catch`, `regression_jelly_raft`), with the same sizes, steps, recorded values, bit-identity check and 1e-4 tolerance. Each test runs its two runs on two threads with `std::thread::scope`. `cargo test --lib` of the test(s), 3 runs: before 177.6, 186.7, 191.9 s, median 186.7 s; after 58.8, 56.8, 57.3 s, median 57.3 s (3.3x). The whole library suite in the full check: 211.0 s (T7 run) to 89.0 s. The guard list in the ground rules now names these tests. Full check passed (2721 tests).
 - [ ] **T9 Shared engine build across projects.** A new project's first run
   compiles the engine in 131 s (902 s CPU), and each project's target is
   2-3 GB. Use a shared target dir per engine version (for example
@@ -1527,3 +1528,4 @@ test code) found no per-frame allocation or scan.
 - 2026-10-17 09:15 N1 done (name index kept by `Name` observers, scan dropped; `debris 100000` first frame 10.74 s to 0.26 s); full check passed; commit follows 1579681; 4 items since sweep 5; next T7.
 - 2026-10-17 10:05 T7 done (`dropped_fields` compares entities one at a time on rayon, no whole-document clones; `validate` on 50K 1.50 s to 0.52 s, same output); full check passed; commit follows f1af956; 5 items since sweep 5; next discovery sweep 6.
 - 2026-10-17 11:40 Discovery sweep 6 (benchmarks plus `rusting` scene commands at 50K): counters match sweep 5; T7 also made `fix` 1.49 to 0.54 s; added P8 (`scene patch` quadratic, 170 s at 50K), P9 (collab `diff_scene` quadratic, 0.89 s at 10K every 100 ms) and P10 (`scene inspect` parses twice); next T13.
+- 2026-10-17 12:00 T13 done (regression scenes split into 8 tests, both runs on threads; 186.7 to 57.3 s, library suite 211 to 89 s); full check passed; commit follows 63b8b90; 1 item since sweep 6; next T9.

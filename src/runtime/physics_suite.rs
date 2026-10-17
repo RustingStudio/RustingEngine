@@ -1115,35 +1115,97 @@ mod tests {
         assert!(ragdolls.error < 0.05, "{ragdolls:?}");
     }
 
-    #[test]
-    fn regression_scenes_repeat_their_recorded_results() {
-        // Recorded on 2026-10-11 with the CPU solver (x86_64). Each run
-        // is bit-identical to the one before it; the tolerance only
-        // allows for another libm. A change past it is a solver change:
-        // check the scene in the example, then record the new value.
-        for (scene, size, steps, recorded) in [
-            (SuiteScene::JointChain, 8, 240, 0.207_075_94),
-            (SuiteScene::ArticulatedChain, 8, 240, 1.907_348_6e-6),
-            (SuiteScene::CharacterStairs, 4, 180, -4.085_898_4e-4),
-            (SuiteScene::VehicleStress, 1, 240, 0.068_611_324),
-            (SuiteScene::RagdollPile, 1, 120, 0.015_326_262),
-            (SuiteScene::BuoyancySort, 4, 240, 0.0),
-            (SuiteScene::SheetCatch, 4, 180, 0.0),
-            (SuiteScene::JellyRaft, 4, 240, 0.0),
-        ] {
-            let first = scene.run(size, steps);
+    // Recorded on 2026-10-11 with the CPU solver (x86_64). Each run is
+    // bit-identical to the one before it; the tolerance only allows for
+    // another libm. A change past it is a solver change: check the scene in
+    // the example, then record the new value. One test per scene, with both
+    // runs on their own threads, so libtest runs the scenes in parallel.
+    fn repeats_its_recorded_result(
+        scene: SuiteScene,
+        size: usize,
+        steps: u32,
+        recorded: f32,
+    ) {
+        let (first, second) = std::thread::scope(|threads| {
+            let first = threads.spawn(|| scene.run(size, steps));
             let second = scene.run(size, steps);
-            assert_eq!(
-                first.error.to_bits(),
-                second.error.to_bits(),
-                "{first:?} {second:?}"
-            );
-            assert!(
-                (first.error - recorded).abs() <= 1e-4,
-                "{} recorded {recorded}, got {first:?}",
-                scene.name()
-            );
-        }
+            (first.join().unwrap(), second)
+        });
+        assert_eq!(
+            first.error.to_bits(),
+            second.error.to_bits(),
+            "{first:?} {second:?}"
+        );
+        assert!(
+            (first.error - recorded).abs() <= 1e-4,
+            "{} recorded {recorded}, got {first:?}",
+            scene.name()
+        );
+    }
+
+    #[test]
+    fn regression_joint_chain() {
+        repeats_its_recorded_result(
+            SuiteScene::JointChain,
+            8,
+            240,
+            0.207_075_94,
+        );
+    }
+
+    #[test]
+    fn regression_articulated_chain() {
+        repeats_its_recorded_result(
+            SuiteScene::ArticulatedChain,
+            8,
+            240,
+            1.907_348_6e-6,
+        );
+    }
+
+    #[test]
+    fn regression_character_stairs() {
+        repeats_its_recorded_result(
+            SuiteScene::CharacterStairs,
+            4,
+            180,
+            -4.085_898_4e-4,
+        );
+    }
+
+    #[test]
+    fn regression_vehicle_stress() {
+        repeats_its_recorded_result(
+            SuiteScene::VehicleStress,
+            1,
+            240,
+            0.068_611_324,
+        );
+    }
+
+    #[test]
+    fn regression_ragdoll_pile() {
+        repeats_its_recorded_result(
+            SuiteScene::RagdollPile,
+            1,
+            120,
+            0.015_326_262,
+        );
+    }
+
+    #[test]
+    fn regression_buoyancy_sort() {
+        repeats_its_recorded_result(SuiteScene::BuoyancySort, 4, 240, 0.0);
+    }
+
+    #[test]
+    fn regression_sheet_catch() {
+        repeats_its_recorded_result(SuiteScene::SheetCatch, 4, 180, 0.0);
+    }
+
+    #[test]
+    fn regression_jelly_raft() {
+        repeats_its_recorded_result(SuiteScene::JellyRaft, 4, 240, 0.0);
     }
 
     #[test]
