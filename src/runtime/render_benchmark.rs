@@ -236,7 +236,16 @@ pub struct RenderBenchmarkExtras {
     /// A [`super::LightProbeGrid`] of [`RENDER_BENCHMARK_PROBES`] probes
     /// over the whole scene; the High profile relights it every frame.
     pub probes: bool,
+    /// Rain of [`RENDER_BENCHMARK_RAIN`] CPU particles from emitters with
+    /// `blockers` on, falling onto a hilly heightfield under roofs that
+    /// are [`super::ParticleBlocker`]s.
+    pub rain: bool,
 }
+
+/// CPU rain particles, emitters, and roofs of the rain mode.
+pub const RENDER_BENCHMARK_RAIN: [usize; 3] = [50_000, 16, 16];
+/// Height samples along each side of the rain mode's heightfield.
+pub const RENDER_BENCHMARK_RAIN_GROUND: usize = 257;
 
 /// Probes along each axis of the extras' light probe grid: the renderer's
 /// cap of 64.
@@ -590,6 +599,116 @@ fn spawn_effects(world: &mut World) {
     }
 }
 
+fn spawn_rain(world: &mut World) {
+    let [particles, emitters, roofs] = RENDER_BENCHMARK_RAIN;
+    let samples = RENDER_BENCHMARK_RAIN_GROUND;
+    let spacing = 64.0 / (samples - 1) as f32;
+    let ground = super::Heightfield {
+        heights: (0..samples)
+            .map(|row| {
+                (0..samples)
+                    .map(|column| {
+                        let [x, z] =
+                            [column, row].map(|at| at as f32 * spacing);
+                        0.3 + 0.3 * (x * 0.3).sin() * (z * 0.2).cos()
+                    })
+                    .collect()
+            })
+            .collect(),
+        spacing,
+        ..super::Heightfield::default()
+    };
+    let (cube, ground_mesh, ground_material, roof_material) = {
+        let mut assets =
+            world.get_resource_or_insert_with(AssetServer::default);
+        let ground_mesh = assets.meshes.insert(ground.mesh());
+        let ground_material = assets.materials.insert(MaterialAsset {
+            name: "Benchmark Wet Ground".into(),
+            base_color: [0.25, 0.3, 0.2, 1.0],
+            roughness: 0.3,
+            ..MaterialAsset::default()
+        });
+        let roof_material = assets.materials.insert(MaterialAsset {
+            name: "Benchmark Roof".into(),
+            base_color: [0.5, 0.2, 0.15, 1.0],
+            roughness: 0.8,
+            ..MaterialAsset::default()
+        });
+        (
+            assets.fallback_mesh,
+            ground_mesh,
+            ground_material,
+            roof_material,
+        )
+    };
+    world.spawn((
+        Name("Benchmark Rain Ground".into()),
+        Transform::default(),
+        MeshRenderer {
+            mesh: ground_mesh,
+            material: ground_material,
+            cast_shadows: false,
+            receive_shadows: true,
+        },
+        Visibility::default(),
+        ground,
+    ));
+    let side = (emitters as f32).sqrt().ceil() as usize;
+    let per_emitter = (particles / emitters) as u32;
+    for index in 0..emitters {
+        let [x, z] = grid(index, side, 14.0);
+        world.spawn((
+            Name(format!("Benchmark Rain {index}")),
+            Transform {
+                position: [x, 20.0, z],
+                ..Transform::default()
+            },
+            super::ParticleEmitter {
+                // About 1.5 s to fall 20 m, so the cap stays nearly full.
+                rate: per_emitter as f32 / 1.5,
+                max_particles: per_emitter,
+                shape: super::EmitterShape::Box,
+                shape_size: [7.0, 0.5, 7.0],
+                lifetime: [3.0, 3.0],
+                speed: [4.0, 6.0],
+                size: [0.02, 0.04],
+                direction: [0.0, -1.0, 0.0],
+                spread: 0.05,
+                gravity: 9.8,
+                color_over_life: vec![super::ColorKey {
+                    t: 0.0,
+                    color: [0.7, 0.8, 1.0, 0.5],
+                }],
+                facing: super::ParticleFacing::Velocity,
+                stretch: 0.03,
+                blockers: true,
+                ..super::ParticleEmitter::default()
+            },
+            super::ParticleSystem::default(),
+        ));
+    }
+    let side = (roofs as f32).sqrt().ceil() as usize;
+    for index in 0..roofs {
+        let [x, z] = grid(index, side, 14.0);
+        world.spawn((
+            Name(format!("Benchmark Roof {index}")),
+            Transform {
+                position: [x + 2.0, 4.0, z + 2.0],
+                scale: [5.0, 0.3, 5.0],
+                ..Transform::default()
+            },
+            MeshRenderer {
+                mesh: cube,
+                material: roof_material,
+                cast_shadows: true,
+                receive_shadows: true,
+            },
+            Visibility::default(),
+            super::ParticleBlocker { extents: [0.5; 3] },
+        ));
+    }
+}
+
 /// Street-level camera at `frame` of the city path: once round a square of
 /// streets in [`RENDER_BENCHMARK_FRAMES`] frames, facing the way it walks,
 /// so buildings hide most of the city. The path is closed.
@@ -749,6 +868,9 @@ pub fn spawn_render_benchmark_extras(
     spawn_city(world, extras.city);
     if extras.effects {
         spawn_effects(world);
+    }
+    if extras.rain {
+        spawn_rain(world);
     }
     if extras.probes {
         world.spawn((
@@ -1028,5 +1150,41 @@ mod tests {
             .collect();
         assert_eq!(grids, [RENDER_BENCHMARK_PROBES]);
         assert_eq!(RENDER_BENCHMARK_PROBES.iter().product::<u32>(), 64);
+    }
+
+    #[test]
+    fn rain_comes_from_blocked_cpu_emitters_over_ground_and_roofs() {
+        let mut world = World::new();
+        spawn_render_benchmark_extras(
+            &mut world,
+            RenderBenchmarkExtras {
+                rain: true,
+                ..RenderBenchmarkExtras::default()
+            },
+        );
+        let [particles, emitters, roofs] = RENDER_BENCHMARK_RAIN;
+        let rain: Vec<_> = world
+            .query::<&super::super::ParticleEmitter>()
+            .iter(&world)
+            .map(|emitter| {
+                (emitter.blockers, emitter.simulation, emitter.max_particles)
+            })
+            .collect();
+        assert_eq!(rain.len(), emitters);
+        assert!(rain.iter().all(|&(blockers, simulation, _)| {
+            blockers && simulation == super::super::ParticleSimulation::Cpu
+        }));
+        let cap: u32 = rain.iter().map(|(.., max)| max).sum();
+        assert_eq!(cap as usize, particles);
+        let blockers = world
+            .query::<&super::super::ParticleBlocker>()
+            .iter(&world)
+            .count();
+        assert_eq!(blockers, roofs);
+        let ground = world
+            .query::<&super::super::Heightfield>()
+            .single(&world)
+            .unwrap();
+        assert_eq!(ground.heights.len(), RENDER_BENCHMARK_RAIN_GROUND);
     }
 }

@@ -13,7 +13,8 @@
 //! and spot lights, `--city N` adds a city of N buildings walked at street
 //! level, `--effects` adds 50K GPU particles, 2K see-through spheres and
 //! 300 skinned characters, `--probes` adds a 64-probe light probe grid over
-//! the scene, and `--extent WxH` changes the frame size.
+//! the scene, `--rain` adds 50K CPU raindrops stopped by a heightfield and
+//! roofs, and `--extent WxH` changes the frame size.
 //! `--repeat N` runs N times, prints the minimum and median mean frame
 //! time, warns when they spread over 20%, and keeps the median run.
 //!
@@ -65,6 +66,7 @@ fn main() {
             "--city" => extras.city = value().parse().expect("count"),
             "--effects" => extras.effects = true,
             "--probes" => extras.probes = true,
+            "--rain" => extras.rain = true,
             "--extent" => extent = size(value()),
             "--repeat" => repeats = value().parse().expect("count"),
             _ => positional.push(argument),
