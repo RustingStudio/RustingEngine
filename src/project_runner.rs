@@ -9724,4 +9724,125 @@ mod tests {
         eprintln!("ms per tick (fixed, update, post_update, extract): {sum:?}");
         assert!(sum.iter().sum::<f64>() < 5.0, "{sum:?}");
     }
+
+    /// Writes the M3h load-test project under `folder`: `textures` 1024x1024
+    /// PNG files on as many cubes, and `instances` copies of one prefab of
+    /// two textured cubes. Returns the cooked main scene.
+    fn write_load_test_project(
+        folder: &Path,
+        textures: usize,
+        instances: usize,
+    ) -> PathBuf {
+        use crate::runtime::{
+            save_scene, MeshRenderer, Name, SceneId, SceneInstance,
+        };
+        use crate::MaterialAsset;
+        let _ = std::fs::remove_dir_all(folder);
+        std::fs::create_dir_all(folder.join("assets")).unwrap();
+        std::fs::create_dir_all(folder.join("scenes")).unwrap();
+        let texture_paths = (0..textures)
+            .map(|index| {
+                let path = folder.join(format!("assets/texture_{index}.png"));
+                image::RgbaImage::from_fn(1024, 1024, |x, y| {
+                    let seed = x ^ y.rotate_left(3) ^ (index as u32 * 37);
+                    image::Rgba([
+                        seed as u8,
+                        (x + index as u32) as u8,
+                        y as u8,
+                        255,
+                    ])
+                })
+                .save(&path)
+                .unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        // Cubes with the given textures, side by side from `origin`.
+        let spawn_cubes = |app: &mut App, paths: &[PathBuf], origin: f32| {
+            for (index, path) in paths.iter().enumerate() {
+                let (mesh, material) = {
+                    let mut assets =
+                        app.world_mut().resource_mut::<AssetServer>();
+                    let texture = assets.load_texture(path).unwrap();
+                    let material = assets.materials.insert(MaterialAsset {
+                        base_color_texture: Some(texture),
+                        ..MaterialAsset::default()
+                    });
+                    (
+                        assets.builtin_primitive(
+                            crate::assets::PrimitiveShape::Cube,
+                        ),
+                        material,
+                    )
+                };
+                app.spawn((
+                    SceneId::new(),
+                    Name(format!("Cube {index}")),
+                    Transform::new([origin + index as f32 * 2.0, 0.0, 0.0]),
+                    MeshRenderer {
+                        mesh,
+                        material,
+                        cast_shadows: true,
+                        receive_shadows: true,
+                    },
+                ));
+            }
+        };
+        let prefab = folder.join("assets/crate.rscene");
+        let mut app = App::new();
+        app.add_plugin(AssetPlugin).unwrap();
+        spawn_cubes(&mut app, &texture_paths[..2.min(textures)], 0.0);
+        save_scene(app.world_mut(), &prefab, "Crate").unwrap();
+
+        let mut app = App::new();
+        app.add_plugin(AssetPlugin).unwrap();
+        spawn_cubes(&mut app, &texture_paths, -10.0);
+        for index in 0..instances {
+            app.spawn((
+                SceneId::new(),
+                Name(format!("Crate {index}")),
+                Transform::new([
+                    (index % 20) as f32 * 3.0,
+                    0.0,
+                    (index / 20) as f32 * 3.0 + 4.0,
+                ]),
+                SceneInstance {
+                    source: prefab.clone(),
+                },
+            ));
+        }
+        let source = folder.join("scenes/main.rscene");
+        save_scene(app.world_mut(), &source, "Load Test").unwrap();
+        let cooked = folder.join("build/main.rscene.bin");
+        crate::runtime::cook_scene(&source, &cooked).unwrap();
+        cooked
+    }
+
+    #[test]
+    fn load_test_project_places_its_textures_and_prefab_copies() {
+        let folder = std::env::temp_dir()
+            .join(format!("rusting-load-test-{}", uuid::Uuid::new_v4()));
+        let cooked = write_load_test_project(&folder, 3, 4);
+        let runtime =
+            load_project_runtime(&cooked, crate::demo::DemoPlugin).unwrap();
+        let world = runtime.world();
+        // The engine's own default texture, then the three files.
+        assert_eq!(world.resource::<AssetServer>().textures.len(), 4);
+        let mut renderers =
+            world.try_query::<&crate::runtime::MeshRenderer>().unwrap();
+        assert_eq!(renderers.iter(world).count(), 3 + 4 * 2);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Writes the M3h project (50 textures, 200 prefab copies) to
+    /// `target/perf-loop/m3h`; time it with
+    /// `RUSTING_HEADLESS_TICKS=1 game target/perf-loop/m3h/build/main.rscene.bin`,
+    /// which prints the `FIRST_FRAME_MARKER` line.
+    #[test]
+    #[ignore = "writes the 50-texture load-test project"]
+    fn write_m3h_load_test_project() {
+        let folder =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("target/perf-loop/m3h");
+        write_load_test_project(&folder, 50, 200);
+    }
 }
