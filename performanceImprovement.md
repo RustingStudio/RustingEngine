@@ -1212,7 +1212,7 @@ light-scaling evidence. Nsight on the screens run (frame-pointer build,
 5024 samples): `render_screens` holds 53% of all samples. The grep audit
 of `post_effects.rs` found only `Arc` clones.
 
-- [ ] **P4 Camera-screen feeds redo the main view's camera-free work.**
+- [-] **P4 Camera-screen feeds redo the main view's camera-free work.**
   - The problem: `render_screens` (`scene_renderer.rs:2808`) gives each
     feed its own `SceneRenderer`, and each feed's `render_frame` packs and
     uploads every instance again (`prepare_render_instances`, `:7619`),
@@ -1236,8 +1236,10 @@ of `post_effects.rs` found only `Arc` clones.
     screen-feed tests and golden images unchanged.
   Split into P4a and P4b.
   - [x] **P4a** Count feed uploads in `screen_counters` and the report.
-  - [ ] **P4b** Feeds reuse the main renderer's packed instance buffer.
+  - [x] **P4b** Feeds reuse the main renderer's packed instance buffer.
   - P4a Done: `render_screens` adds each feed's `upload_bytes` to `screen_counters`, and render_bench reports the total as `screen_upload_bytes` (`upload_bytes` still means the main view, so baselines compare). Before, feed uploads were not counted anywhere. `render_bench eco --screens 6 --bears 5000 --bear-updates 500` (`target/perf-loop/p4a-after.*`, `strata` on the GPU): the main view uploads 1.53 MB a frame, the six feeds 7.75 MB a frame (5x), which is the instance buffer once per feed; `screens` 2.95 ms. Counters are exact, so one run. Test: `benchmark_counts_screen_feeds_and_bears_apart` now also checks `screen_upload_bytes > 0`. Full check passed (2686 tests).
+  - P4b Done: a moved frame's instance upload is shared through `SceneRenderer::shared_instances` (revisions plus buffer). `render_screens` hands it to each feed and takes it back, and the move path reuses it when the renderables and layout revisions and the length match, instead of uploading its own copy. Packing reads only the render world, the assets and the physics indices, so the bytes are the same. `render_bench eco --screens 6 --bears 5000 --bear-updates 500 --repeat 3` (`target/perf-loop/p4b-{before,after}.*`, `strata` on the GPU at 60%, median of 3): main-view upload 1.53 MB to 0.074 MB a frame (instances part 1.46 MB to 3.3 KB), feed upload 7.75 to 2.13 MB a frame, `prepare` 0.18 to 0.10 ms, `screens` 3.07 to 2.71 ms (-12%), frame 11.62 to 11.15 ms. Draws (72), screen draws (399), triangles and screen triangles unchanged. Test: `screen_feeds_share_the_moved_instance_upload` (the feed and the main view hold the same instance buffer after a moved frame). Full check passed (2687 tests).
+  - Blocked: the `screens` part of the gate (-25%) is not met; -12% is what the instance upload gives. Packing itself is a matrix scan of microseconds. What is left per feed is camera-dependent: shadow runs, light clusters and command building. The item makes sharing shadows or lowering feed quality an owner decision. No stash: P4a and P4b are committed.
 
 - [x] **P5 The scene light loop shades lights that cannot reach the pixel.**
   - The problem: the cluster loop in `scene.frag` (`:655-742`) computes
@@ -1281,3 +1283,4 @@ of `post_effects.rs` found only `Arc` clones.
 - 2026-10-17 00:55 M3a committed (53eae9b). Discovery sweep 3 (benchmarks, Nsight on 6 camera screens, audit of `post_effects.rs`): added P4 (screen feeds repack instances, shadows and clusters per feed) and P5 (light loop shades zero-attenuation lights); next P5.
 - 2026-10-17 01:20 P5 done (light loop skips zero-attenuation lights; Scene at 256 lights 5.17 to 3.67 ms), commit follows a233240; next P4.
 - 2026-10-17 01:35 P4 split into P4a-P4b; P4a done (feed uploads counted: 7.75 MB a frame for 6 feeds against 1.53 MB in the main view), commit follows a15ff8b; next P4b.
+- 2026-10-17 02:05 P4b done (feeds share the moved-instance upload: feed upload 7.75 to 2.13 MB a frame, `screens` 3.07 to 2.71 ms); P4 blocked on the 25% gate (owner decision on shared shadows); commit follows c984bb5; next P1.

@@ -1300,6 +1300,16 @@ impl PreparedRenderInstances {
     }
 }
 
+/// Moved-instance upload for one renderables revision, which the main view
+/// and its camera-screen feeds share instead of each uploading the same
+/// packed instances.
+#[derive(Clone)]
+struct SharedInstances {
+    renderables_revision: u64,
+    layout_revision: u64,
+    instances: Subbuffer<[RenderInstanceUpload]>,
+}
+
 /// Instances the main pass draws, compacted per batch.
 struct PreparedVisibility {
     /// Clip matrix the list was picked for and whether the frustum test
@@ -2027,6 +2037,8 @@ pub struct SceneRenderer {
     screen_feeds: HashMap<u64, ScreenFeed>,
     /// Draws and triangles of the feeds the last `render_screens` drew.
     screen_counters: RenderCounters,
+    /// Latest moved-instance upload among this renderer and its feeds.
+    shared_instances: Option<SharedInstances>,
     /// Calls of [`Self::render_screens`], for `update_every`.
     screen_frame: u64,
     /// Feeds the last [`Self::render_screens`] drew: camera and feed key.
@@ -2412,6 +2424,7 @@ impl SceneRenderer {
             prepared_materials: HashMap::new(),
             screen_feeds: HashMap::new(),
             screen_counters: RenderCounters::default(),
+            shared_instances: None,
             screen_frame: 0,
             screens_drawn: Vec::new(),
             white_texture,
@@ -2913,6 +2926,7 @@ impl SceneRenderer {
                 feed.renderer.prepared_physics = Some(physics.clone());
                 feed.renderer.last_physics_tick = render_world.physics_tick;
             }
+            feed.renderer.shared_instances = self.shared_instances.clone();
             let options = SceneRenderOptions {
                 camera: Some(screen.camera),
                 grading: screen.grading,
@@ -2927,6 +2941,7 @@ impl SceneRenderer {
                 render_world,
                 assets,
             )?;
+            self.shared_instances = feed.renderer.shared_instances.clone();
             let counters = feed.renderer.render_counters();
             self.screen_counters.draws += counters.draws;
             self.screen_counters.triangles += counters.triangles;
@@ -7672,6 +7687,22 @@ impl SceneRenderer {
                     == render_world.renderables_layout_revision
             {
                 let bytes = prepared.move_instances(render_world);
+                // Packing reads only the render world, the assets and the
+                // physics indices, so a renderer at the same revisions
+                // packed the same bytes.
+                if let Some(shared) =
+                    self.shared_instances.as_ref().filter(|shared| {
+                        shared.renderables_revision
+                            == prepared.renderables_revision
+                            && shared.layout_revision
+                                == prepared.layout_revision
+                            && shared.instances.len()
+                                == prepared.packed.len() as DeviceSize
+                    })
+                {
+                    prepared.instances = shared.instances.clone();
+                    return Ok(());
+                }
                 let upload = self
                     .instance_allocator
                     .allocate_slice::<RenderInstanceUpload>(
@@ -7684,6 +7715,11 @@ impl SceneRenderer {
                     .copy_from_slice(&prepared.packed);
                 self.counters.upload(Upload::Instances, bytes);
                 prepared.instances = upload;
+                self.shared_instances = Some(SharedInstances {
+                    renderables_revision: prepared.renderables_revision,
+                    layout_revision: prepared.layout_revision,
+                    instances: prepared.instances.clone(),
+                });
                 return Ok(());
             }
         }
@@ -22219,6 +22255,70 @@ mod tests {
         assert_eq!(differing(&all, &frustum), 0, "CPU frustum culling");
         assert_eq!(differing(&all, &occlusion), 0, "GPU occlusion culling");
         assert_eq!(differing(&all, &gpu), 0, "GPU frustum culling");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
+    )]
+    fn screen_feeds_share_the_moved_instance_upload() {
+        if vulkano::VulkanLibrary::new().is_err() {
+            eprintln!("skipping: no Vulkan driver present");
+            return;
+        }
+        let mut scene = SlabScene::new(&[
+            (0.0, MaterialAsset::default()),
+            (1.0, MaterialAsset::default()),
+        ]);
+        scene.render_world.renderables_layout_revision = 1;
+        let screen = crate::runtime::ExtractedScreen {
+            material: scene.render_world.renderables[1].material,
+            camera: scene.render_world.active_camera.unwrap(),
+            size: [8, 8],
+            mesh: scene.render_world.renderables[1].mesh,
+            transform: scene.render_world.renderables[1].transform,
+            update_every: 1,
+            enabled: true,
+            grading: None,
+            exposure: 1.0,
+        };
+        scene.render_world.screens.push(screen);
+        let frame = |scene: &mut SlabScene| {
+            let before = scene.now();
+            let screens = scene
+                .renderer
+                .render_screens(
+                    before,
+                    &scene.render_world,
+                    &scene.assets,
+                    scene.extent,
+                )
+                .unwrap();
+            scene
+                .render(screens)
+                .then_signal_fence_and_flush()
+                .unwrap()
+                .wait(None)
+                .unwrap();
+        };
+        frame(&mut scene);
+        // A moved frame: the feed packs and uploads first, then the main
+        // view takes the same buffer.
+        scene.render_world.renderables[0].transform.matrix =
+            Matrix4::new_translation(&nalgebra::Vector3::new(0.1, 0.0, 0.0))
+                .into();
+        scene.render_world.renderables_revision += 1;
+        frame(&mut scene);
+        assert_eq!(scene.renderer.screens_drawn(), 1);
+        let main = &scene.renderer.prepared_instances.as_ref().unwrap();
+        let feed = scene.renderer.screen_feeds.values().next().unwrap();
+        let feed = feed.renderer.prepared_instances.as_ref().unwrap();
+        assert_eq!(feed.packed[..], main.packed[..]);
+        assert!(std::sync::Arc::ptr_eq(
+            feed.instances.buffer(),
+            main.instances.buffer()
+        ));
     }
 
     #[test]
