@@ -1056,8 +1056,6 @@ impl GameScene<'_> {
         material: crate::assets::Handle<crate::assets::MaterialAsset>,
         classes: crate::runtime::ObjectClasses,
     ) -> Entity {
-        // The index keeps names of despawned or renamed objects, so only a
-        // live entity that still carries the name blocks the spawn.
         if find_named_entity(self.world, &name).is_some() {
             name_taken(&name);
         }
@@ -1067,7 +1065,7 @@ impl GameScene<'_> {
             .spawn((
                 crate::runtime::SceneId::new(),
                 order,
-                Name(name.clone()),
+                Name(name),
                 transform,
                 crate::runtime::MeshRenderer {
                     mesh,
@@ -1081,10 +1079,6 @@ impl GameScene<'_> {
         if !classes.names.is_empty() {
             self.world.entity_mut(entity).insert(classes);
         }
-        self.world
-            .resource_mut::<SceneNameIndex>()
-            .entities
-            .insert(name, entity);
         entity
     }
 
@@ -4008,6 +4002,56 @@ fn ensure_scene_name_index(world: &mut World) {
         entities,
         initialized: true,
     });
+    observe_scene_names(world);
+}
+
+/// The observers that keep [`SceneNameIndex`] current.
+#[derive(Resource)]
+struct SceneNameObservers([Entity; 2]);
+
+/// Adds observers, once per world, that track every `Name` inserted,
+/// replaced or removed, including through `world()`, so a lookup never
+/// scans the scene.
+fn observe_scene_names(world: &mut World) {
+    use bevy_ecs::prelude::{Discard, Insert, On, Query, ResMut};
+    if let Some(observers) = world.get_resource::<SceneNameObservers>() {
+        if observers
+            .0
+            .iter()
+            .all(|&entity| world.get_entity(entity).is_ok())
+        {
+            return;
+        }
+    }
+    let inserted = world
+        .add_observer(
+            |on: On<Insert, Name>,
+             names: Query<&Name>,
+             index: Option<ResMut<SceneNameIndex>>| {
+                if let (Some(mut index), Ok(name)) =
+                    (index, names.get(on.entity))
+                {
+                    index.entities.insert(name.0.clone(), on.entity);
+                }
+            },
+        )
+        .id();
+    let discarded = world
+        .add_observer(
+            |on: On<Discard, Name>,
+             names: Query<&Name>,
+             index: Option<ResMut<SceneNameIndex>>| {
+                if let (Some(mut index), Ok(name)) =
+                    (index, names.get(on.entity))
+                {
+                    if index.entities.get(&name.0) == Some(&on.entity) {
+                        index.entities.remove(&name.0);
+                    }
+                }
+            },
+        )
+        .id();
+    world.insert_resource(SceneNameObservers([inserted, discarded]));
 }
 
 /// `; did you mean `A`, `B`?` with the scene object names closest to `name`,
@@ -4128,7 +4172,9 @@ fn apply_object_save(world: &mut World, text: &str) -> Option<u32> {
 
 fn find_named_entity(world: &mut World, name: &str) -> Option<Entity> {
     ensure_scene_name_index(world);
-    let indexed = world
+    // The observers keep the index current. A rename through `Mut<Name>`
+    // bypasses them, so an entry is checked against the live name.
+    world
         .resource::<SceneNameIndex>()
         .entities
         .get(name)
@@ -4137,22 +4183,7 @@ fn find_named_entity(world: &mut World, name: &str) -> Option<Entity> {
             world
                 .get::<Name>(*entity)
                 .is_some_and(|current| current.0 == name)
-        });
-    if indexed.is_some() {
-        return indexed;
-    }
-    // Spawned or renamed through `world()`, which the index does not see.
-    // ponytail: linear scan on a miss; track Name changes if misses get hot.
-    let mut names = world.query::<(Entity, &Name)>();
-    let entity = names
-        .iter(world)
-        .find(|(_, current)| current.0 == name)
-        .map(|(entity, _)| entity)?;
-    world
-        .resource_mut::<SceneNameIndex>()
-        .entities
-        .insert(name.to_owned(), entity);
-    Some(entity)
+        })
 }
 
 /// How an object was when the current scene loaded; see
@@ -4239,10 +4270,6 @@ fn copy_tree(world: &mut World, entity: Entity, name: Option<&str>) -> Entity {
         .insert((crate::runtime::SceneId::new(), order));
     if let Some(name) = name {
         world.entity_mut(copy).insert(Name(name.to_owned()));
-        world
-            .resource_mut::<SceneNameIndex>()
-            .entities
-            .insert(name.to_owned(), copy);
     }
     let children = world
         .get::<crate::runtime::Children>(entity)
@@ -8647,6 +8674,43 @@ mod tests {
             world: app.world_mut(),
         };
         scene.spawn_copy("Ember", "Copy", [0.0; 3]);
+    }
+
+    #[test]
+    fn the_name_index_follows_spawns_renames_and_despawns_through_world() {
+        let mut app = App::new();
+        let world = app.world_mut();
+        let crate_entity = world.spawn(Name("Crate".into())).id();
+        assert_eq!(find_named_entity(world, "Crate"), Some(crate_entity));
+        // After the index is built: a direct spawn, a rename and a despawn.
+        let barrel = world.spawn(Name("Barrel".into())).id();
+        assert_eq!(find_named_entity(world, "Barrel"), Some(barrel));
+        world.entity_mut(crate_entity).insert(Name("Box".into()));
+        assert_eq!(find_named_entity(world, "Box"), Some(crate_entity));
+        assert_eq!(find_named_entity(world, "Crate"), None);
+        world.despawn(barrel);
+        assert_eq!(find_named_entity(world, "Barrel"), None);
+        // A scene reload builds the index again without a second observer
+        // pair.
+        forget_old_scene(world);
+        assert_eq!(find_named_entity(world, "Box"), Some(crate_entity));
+        let observers = world.resource::<SceneNameObservers>().0;
+        forget_old_scene(world);
+        find_named_entity(world, "Box");
+        assert_eq!(world.resource::<SceneNameObservers>().0, observers);
+    }
+
+    #[test]
+    #[should_panic(expected = "`Barrel` already exists")]
+    fn a_name_spawned_through_world_after_the_index_blocks_a_spawn() {
+        let mut app = App::new();
+        app.add_plugin(crate::AssetPlugin).unwrap();
+        let mut scene = GameScene {
+            world: app.world_mut(),
+        };
+        scene.spawn_cube("Crate", Transform::default(), &CubeSpawn::new());
+        scene.world().spawn(Name("Barrel".into()));
+        scene.spawn_cube("Barrel", Transform::default(), &CubeSpawn::new());
     }
 
     #[test]

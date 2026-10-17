@@ -675,13 +675,14 @@ known issue noted in its test.
 - [ ] **L10 No hot-reload polling in shipped games.** `assets/mod.rs:3416`
   stats every asset every 500 ms on the main thread. Turn it on only in
   editor and dev runs.
-- [ ] **N1 Spawning by name is O(1).** 98% of the 13-17 s first frame at
+- [x] **N1 Spawning by name is O(1).** 98% of the 13-17 s first frame at
   100K is `find_named_entity` (`project_runner.rs:4127-4153`) from
   `spawn_renderable` (`:1060`). A new name misses `SceneNameIndex` and falls
   back to scanning every `Name`. Keep the index exact with `Name` component
   hooks (`on_insert`, `on_replace`, `on_remove`) and drop the scan. Verify:
   a test that a duplicate name after a `world()` spawn or a rename is still
   caught; first frame at 100K under 0.5 s.
+  - N1 Done: `ensure_scene_name_index` now also adds two observers once per world (`observe_scene_names`, their entities kept in `SceneNameObservers` so a scene reload adds no second pair): `On<Insert, Name>` writes the entry and `On<Discard, Name>` drops it when it points at that entity, so spawns, renames and despawns through `world()` keep `SceneNameIndex` exact. `find_named_entity` drops the scan of every `Name`; a hit is still checked against the live name, since a rename through `Mut<Name>` fires no observer (such a rename is found again only when reinserted). The manual index inserts in `spawn_renderable` and `copy_tree` are gone. `RUSTING_HEADLESS_TICKS=1 physics_bench debris 100000`, first playable frame, 3 runs (`target/perf-loop/n1-{before,after}-*`): before 10513, 10743, 10860 ms, median 10.74 s; after 355, 258, 260 ms, median 0.26 s (41x, under the 0.5 s goal); stdout and stderr otherwise the same. Tests: `the_name_index_follows_spawns_renames_and_despawns_through_world`, `a_name_spawned_through_world_after_the_index_blocks_a_spawn`. Full check passed (2705 tests).
 - [ ] **T7 `rusting validate` as fast as `lint`.** It is 4x slower (2.15 s
   against 0.50 s at 50K). `dropped_field_diagnostics` (`cli.rs:1533`) parses
   the file again, and `scene_patch.rs` `dropped_fields` clones the whole
@@ -1456,3 +1457,4 @@ bench-only M3 scenes): no per-frame allocation or scan on an engine path.
 - 2026-10-17 07:40 M3f done (`physics_suite <path>` writes or checks a JSON `SuiteReport` baseline under render_bench's rules; 29.6 s a run, no regressions on repeat, a tightened copy exits 1); full check passed; commit follows c5c28b6; next M3g.
 - 2026-10-17 08:00 M3g done (editor timings on 10K entities: save 44.1, load 34.5, idle 2.93, edit 8.61, Undo frame 18.73 ms; history 100x one snapshot, the L14a target); full check passed; commit follows 1be699c; next M3h.
 - 2026-10-17 08:45 M3h done (load test: 50 1024x1024 textures and 200 prefab copies, first playable frame 320 ms cooked, 326 ms source); M3 done, claim dropped; full check passed; commit follows 825cc1a; next N1.
+- 2026-10-17 09:15 N1 done (name index kept by `Name` observers, scan dropped; `debris 100000` first frame 10.74 s to 0.26 s); full check passed; commit follows 1579681; 4 items since sweep 5; next T7.

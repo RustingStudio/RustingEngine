@@ -9,6 +9,7 @@
 - GPU physics finds contacts faster in crowded scenes (100,000 falling cubes: contact pass 224 to 161 ms a frame).
 - GPU physics handles very large bodies (ground slabs, walls) faster: their contact pass at 100,000 falling cubes went from 28 to 3 ms a frame.
 - Camera screens upload moving objects once per frame instead of once per screen (6 screens over 5000 bears: 9.3 to 2.2 MB a frame).
+- Spawning many named objects from game code no longer slows down with each object: 100,000 cubes spawn in 0.26 s instead of 10.7 s.
 
 ## [2.5.7] - 2026-10-16
 
