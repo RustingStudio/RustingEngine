@@ -6,7 +6,7 @@ use std::fmt::{Debug, Display, Formatter};
 use std::marker::PhantomData;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use bevy_ecs::prelude::{Local, Res, ResMut, Resource};
@@ -599,8 +599,7 @@ impl<T: Send + 'static> Assets<T> {
         loader: impl FnOnce(&Path) -> Result<T, AssetError> + Send + 'static,
     ) {
         let finished = Arc::clone(&self.finished);
-        // Rayon's pool bounds concurrent decodes to the core count.
-        rayon::spawn(move || {
+        let job = move || {
             let result = catch_unwind(AssertUnwindSafe(|| loader(&path)))
                 .unwrap_or_else(|_| {
                     Err(AssetError::Load {
@@ -616,8 +615,28 @@ impl<T: Send + 'static> Assets<T> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((key, result));
-        });
+        };
+        match asset_pool() {
+            Some(pool) => pool.spawn(job),
+            None => rayon::spawn(job),
+        }
     }
+}
+
+/// Asset reads and decodes run on their own small pool, so a burst of loads
+/// never takes the global Rayon workers the physics narrow phase and islands
+/// wait on.
+fn asset_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        rayon::ThreadPoolBuilder::new()
+            .num_threads((cores / 2).clamp(2, 4))
+            .thread_name(|index| format!("rusting-assets-{index}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
 }
 
 fn read_asset_file(path: &Path) -> Result<Vec<u8>, AssetError> {
@@ -3722,6 +3741,22 @@ mod tests {
         assert_ne!(retried, failed, "a failed path can be retried");
         poll_until_settled(&mut assets, &[retried]);
         assert_eq!(assets.get(retried), Some(&3));
+    }
+
+    #[test]
+    fn async_loads_run_off_the_global_rayon_pool() {
+        let mut assets = Assets::<u32>::default();
+        let handle =
+            assets
+                .load_async("async/thread.bin", |_| {
+                    let name = std::thread::current().name().map(str::to_owned);
+                    Ok(u32::from(name.is_some_and(|name| {
+                        name.starts_with("rusting-assets-")
+                    })))
+                })
+                .unwrap();
+        poll_until_settled(&mut assets, &[handle]);
+        assert_eq!(assets.get(handle), Some(&1));
     }
 
     #[test]
