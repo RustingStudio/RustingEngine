@@ -752,11 +752,27 @@ known issue noted in its test.
     50K objects drop from about 0.5 ms a frame to nothing. Test:
     `cameras_2d_follow_a_renamed_or_despawned_target_to_its_successor`.
     Full check passed (2731 tests).
-- [ ] **U9 Scenario invariants resolve entities once.** `scenario.rs:2333-2366`
+- [x] **U9 Scenario invariants resolve entities once.** `scenario.rs:2333-2366`
   runs `find_entity` (an O(N) scan) and `reflected()` twice per invariant
   per tick, and `has_gpu_bodies` (`:1962`) scans every body every tick.
   Resolve once, reflect once per entity per tick, and keep an index of the
   next step. Extends L5a.
+  - Done: the invariant loop keeps one `find_entity` result and one scene
+    form per entity per tick (checks change nothing), and `reflected_as`
+    and `check_state` take them instead of looking the entity up again.
+    Each invariant used to cost five world scans (two `find_entity` inside
+    `reflected`, called twice, plus the first lookup), not counting
+    `scene_entity_lenient`; now an entity costs one, plus L5a's. Bench
+    (temporary ignored release test, removed): 20K named entities, 60
+    ticks, 4 invariants on 2 entities, invariant cost per tick (run minus
+    the same run without invariants) 0.936 / 0.921 / 0.807 ms before and
+    0.178 / 0.128 / 0.166 ms after (median 0.92 to 0.17 ms). Left out:
+    `has_gpu_bodies` runs only for captured headless runs and is one pass
+    over a single component, and the steps loop is a range test per step,
+    so neither needs an index. Test: two new invariants in
+    `invariants_are_checked_every_tick_and_report_the_first_bad_tick` (a
+    second check on a shared entity, and an absent counter).
+    Full check passed (2731 tests).
 
 ### Build and dev loop (lane: tools)
 
@@ -1641,3 +1657,4 @@ audited hot reload and audio, which no round had covered.
 - 14:10 U10 split into U10a-U10c; U10a done (first play of a 60 s clip streams while the asset pool decodes it: 33.9 to 0.25 ms MP3, 33.2 to 1.2 ms Vorbis); U10b and U10c blocked (gain under the noise); full check passed (2729 tests); 5 items since sweep 6; next discovery sweep 7.
 - 15:30 Discovery sweep 7 (benchmarks, plus an audit of hot reload and audio): counters match sweep 6, times within noise (`fracture_drop` jumps 0.90-1.61 ms between runs); added P11 (hot reload stats every watched file on the main thread every 500 ms, about 1.3 ms at 1000 assets); next U6.
 - 16:00 U6 done (follow targets cached by name; camera follow at 50K names 0.024 to 0.0002 ms); 1 item since sweep 7; full check passed (2731 tests); next U9.
+- 16:55 U9 done (scenario invariants share one lookup and scene form per entity per tick; 4 invariants at 20K entities 0.92 to 0.17 ms a tick); full check passed (2731 tests); 2 items since sweep 7; next L1.
