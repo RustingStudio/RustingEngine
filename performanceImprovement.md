@@ -1347,6 +1347,75 @@ clouds, particle blockers, viewmodels, wind), which no round covered: each
 is gated on its component or a non-zero setting, so a scene without them
 pays nothing.
 
+### Sweep 5 (2026-10-17, after P3, M3b, M3c, M3d and M3e)
+
+Benchmarks in `target/perf-loop/sweep5/`, with other engines' jobs
+(`strata`, `gpu_model`) on the GPU. Counters match sweep 4 (Eco 13 draws,
+High 23, bears 241). Eco frame mean 3.50 ms, CPU 0.57 ms; High 5.00 ms, CPU
+0.71 ms; Eco 50K bears 12.6 ms, CPU 3.76 ms. 100K falling: `contacts` 154.5
+to 126.4 ms and `oversized` 2.84 ms (P3), CPU fixed 2.36 ms per tick,
+extract 4.80 ms a frame. physics_suite metrics are identical to sweep 4 and
+step times are within noise.
+
+Nsight on a frame-pointer build of the new M3 modes, main thread:
+
+| Mode | % | Function | Item |
+|---|---|---|---|
+| `--rain` | 55.8 | `particles::advance` blocker `retain` (`ground_height` per drop) | S3 |
+| `--rain` | 20.8 | `particle_draws`, 19.4 of it the stable depth sort | P7 |
+| `--rain` | 7.9 | `particle_batch` builds a fresh instance list per emitter | P7 |
+| `--effects` | 48.4 | vulkano `AutoCommandBufferBuilder::build` and `add_resources` | N8 |
+| `--effects` | 19.5 | `draw_instances` (vulkano validation and resource tracking) | N8 |
+| `--effects` | 13.8 | `collect_cull_readbacks`, 12.3 self | P6 |
+
+The 2.2 MB a frame of the rain mode is the CPU particle instances (48 bytes
+each). That cost comes with CPU particles, which are the only kind that
+blockers stop, so no item for it. Packing the color to 8 bits would cut it
+by a quarter at a precision cost, which is an owner call. The grep audit
+covered the code changed since sweep 4 (P3's oversized reduce shader and the
+bench-only M3 scenes): no per-frame allocation or scan on an engine path.
+
+- [ ] **P6 The cull counters read the draw commands from write-combined
+  memory.**
+  - The problem: `collect_cull_readbacks` (`scene_renderer.rs:2666`) sums
+    `instance_count` and `index_count` over every indirect draw command of a
+    finished frame (`:2722-2732`). `gpu_cull_buffers` (`:9664`) allocates
+    those commands from `instance_allocator` (`:2263`, `PREFER_DEVICE |
+    HOST_SEQUENTIAL_WRITE`), so on a resizable-BAR GPU the CPU reads each
+    field across the bus uncached. The cost grows with the draw count.
+  - Evidence: Nsight on `render_bench eco --effects` (2933 draws): 13.8% of
+    the main thread's samples, 12.3% self, against 48.4% for all of
+    vulkano's `build`. At 13 draws (plain Eco) it does not show.
+  - Fix: after the last draw, copy each command buffer into a
+    `PREFER_HOST | HOST_RANDOM_ACCESS` buffer (the per-frame `transient`
+    allocator, `:2315`) with `copy_buffer`, and sum that copy. Or count
+    `visible` and `triangles` in the cull shader into a small counter
+    buffer (a counter that feeds no simulation, so atomics are fine).
+  - Gate: `collect_cull_readbacks` drops below 1% of main-thread samples in
+    `--effects`, and the `visible`, `culled` and triangle counters keep
+    their values (the P1 tests pass).
+- [ ] **P7 CPU particle draws sort and copy every drop three times a
+  frame.**
+  - The problem: `particle_draws` (`scene_renderer.rs:11499`) copies each
+    batch with `to_vec` (`:11529`), stable-sorts each alpha batch with a
+    comparator that recomputes both depths per comparison (`:11531`),
+    builds a second `Vec<ParticleVertex>`, and the caller copies that into
+    the transient upload (`:5643-5650`). Before that, `particle_batch`
+    (`particles.rs:1381`) collects a fresh `ParticleInstance` list per
+    emitter every frame.
+  - Evidence: Nsight on `render_bench eco --rain` (50K CPU drops in 16
+    alpha emitters): `particle_draws` 20.8% of the main thread's samples,
+    19.4% in the sort; `particle_batch` 7.9%. M3e: record 3.01 ms against
+    0.25 ms plain.
+  - Fix: compute each drop's depth once, sort `(depth, index)` pairs with
+    `sort_unstable_by` and the index as tie-break (the same order as
+    today's stable sort, so the images stay), and write the vertices
+    straight into the transient slice. Then reuse the batch's instance
+    `Vec` across frames in extraction.
+  - Gate: `record` in `render_bench eco --rain --repeat 3` falls at least
+    40% (median of 3), with a test that the draw order of tied depths is
+    unchanged.
+
 ## Loop log
 
 - 2026-10-16 18:40 M2a done (baseline compare, JSON stdout, driver drift warnings); full check passed; next M2b.
@@ -1380,3 +1449,4 @@ pays nothing.
 - 2026-10-17 05:33 M3c done (render_bench `--effects`: 50K GPU particles, 2K blended spheres, 300 GPU-skinned characters; Eco frame 3.62 to 49.83 ms, CPU record 27 ms for 2933 draws); full check passed; commit follows 197dac9; next M3d.
 - 2026-10-17 05:55 M3d done (render_bench `--probes`: 64-probe grid on High, frame 4.97 to 11.67 ms, all of it untimed probe relight; R1a/R1b target); full check passed; commit follows 0fef9bf; next M3e.
 - 2026-10-17 06:22 M3e done (render_bench `--rain`: 50K CPU drops with blockers on a 257x257 heightfield; Eco frame 3.74 to 19.04 ms, fixed 8.23 ms, 2.2 MB a frame upload); full check passed; commit follows 7dde9e4; 5 items since sweep 4, so sweep 5 next.
+- 2026-10-17 07:20 Discovery sweep 5 (benchmarks plus Nsight on `--rain` and `--effects`): counters match sweep 4, `contacts` at 100K down to 126.4 ms; hot spots map to S3 and N8; added P6 (cull counters read write-combined memory) and P7 (CPU particle draw sort and copies); next M3f.
