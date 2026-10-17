@@ -2636,11 +2636,12 @@ pub(super) fn draw_hud(
         Option<Res<TextScale>>,
         Query<&super::InputAction>,
         Option<Res<RebindWait>>,
-        Query<(&super::Name, &GlobalTransform)>,
+        Query<(Entity, &super::Name, &GlobalTransform)>,
     ),
-    (folder, mut fonts): (
+    (folder, mut fonts, mut found): (
         Option<Res<crate::project_runner::ProjectFolder>>,
         bevy_ecs::system::Local<HudFonts>,
+        bevy_ecs::system::Local<std::collections::HashMap<String, Entity>>,
     ),
 ) {
     let assets = folder.map_or_else(
@@ -2733,8 +2734,8 @@ pub(super) fn draw_hud(
             None => align.pos_in_rect(&area) + offset,
             Some(target) => {
                 let Some(on_screen) = camera.and_then(|(.., camera, view)| {
-                    let (_, at) =
-                        named.iter().find(|(name, _)| name.0 == *target)?;
+                    let (.., at) =
+                        super::find_named(&mut found, target, &named)?;
                     let at = at.matrix[3];
                     let point = [0, 1, 2]
                         .map(|axis| at[axis] + element.follow_offset[axis]);

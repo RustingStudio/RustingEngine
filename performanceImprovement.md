@@ -736,11 +736,22 @@ known issue noted in its test.
     `buses()` reads the meter, and only scenarios call it, on the offline
     mixer's own thread. A running game never locks the meter outside the
     audio callback, so the lock has no contention to remove.
-- [ ] **U6 Follow targets resolved once.** HUD follow (`game_feel.rs`,
+- [x] **U6 Follow targets resolved once.** HUD follow (`game_feel.rs`,
   about `:2740`) and `follow_cameras_2d` (`two_d.rs:963-990`) find the
   target by a linear name scan every frame. Cache the Entity, and re-resolve
   only when it is gone or renamed. Keep the first-match rule for duplicate
   names.
+  - Done: `runtime::find_named` keeps each name's match in a system
+    `Local` map and scans again only when that object is gone or renamed,
+    taking the first match as before. `follow_cameras_2d` and the HUD
+    follow both use it. Bench (temporary ignored release test, removed):
+    `follow_cameras_2d` with 50K named objects and the target last in
+    query order, 300 runs, p50 0.0243 / 0.0243 / 0.0240 ms before and
+    0.0002 / 0.0002 / 0.0002 ms after (median 0.024 to 0.0002 ms). The HUD
+    paid the same scan once per following element, so 20 name tags at
+    50K objects drop from about 0.5 ms a frame to nothing. Test:
+    `cameras_2d_follow_a_renamed_or_despawned_target_to_its_successor`.
+    Full check passed (2731 tests).
 - [ ] **U9 Scenario invariants resolve entities once.** `scenario.rs:2333-2366`
   runs `find_entity` (an O(N) scan) and `reflected()` twice per invariant
   per tick, and `has_gpu_bodies` (`:1962`) scans every body every tick.
@@ -1629,3 +1640,4 @@ audited hot reload and audio, which no round had covered.
 - 13:45 X4 done (asset loads on their own 2-4 thread pool: tick p99 during 50 texture loads 108.5 to 3.0 ms); full check passed (2727 tests); 4 items since sweep 6; next U10.
 - 14:10 U10 split into U10a-U10c; U10a done (first play of a 60 s clip streams while the asset pool decodes it: 33.9 to 0.25 ms MP3, 33.2 to 1.2 ms Vorbis); U10b and U10c blocked (gain under the noise); full check passed (2729 tests); 5 items since sweep 6; next discovery sweep 7.
 - 15:30 Discovery sweep 7 (benchmarks, plus an audit of hot reload and audio): counters match sweep 6, times within noise (`fracture_drop` jumps 0.90-1.61 ms between runs); added P11 (hot reload stats every watched file on the main thread every 500 ms, about 1.3 ms at 1000 assets); next U6.
+- 16:00 U6 done (follow targets cached by name; camera follow at 50K names 0.024 to 0.0002 ms); 1 item since sweep 7; full check passed (2731 tests); next U9.
