@@ -1915,8 +1915,9 @@ pub struct RenderCapacityDiagnostics {
     /// physics frame, summed over its steps and contact rounds. Each one
     /// tests every body.
     pub physics_oversized_bodies: u32,
-    /// Contact-grid neighbours visited only because two cells share a hash
-    /// slot, in the latest completed physics frame.
+    /// Contact-grid slot entries filed from a cell other than the scanned
+    /// one, because two cells share a hash slot; the contact pass skips
+    /// them after reading their position. Latest completed physics frame.
     pub physics_grid_hash_collisions: u32,
     /// Body pair tests made through the contact fallback list in the latest
     /// completed physics frame; the extra work overflow and oversized bodies
