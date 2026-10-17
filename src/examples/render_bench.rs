@@ -11,7 +11,8 @@
 //! `--screen-every N` draws each feed every N frames, `--no-bodies` drops
 //! the 1,000 GPU physics bodies, `--lights N` adds a night street of N point
 //! and spot lights, `--city N` adds a city of N buildings walked at street
-//! level, and `--extent WxH` changes the frame size.
+//! level, `--effects` adds 50K GPU particles, 2K see-through spheres and
+//! 300 skinned characters, and `--extent WxH` changes the frame size.
 //! `--repeat N` runs N times, prints the minimum and median mean frame
 //! time, warns when they spread over 20%, and keeps the median run.
 //!
@@ -61,6 +62,7 @@ fn main() {
             "--no-bodies" => extras.without_bodies = true,
             "--lights" => extras.lights = value().parse().expect("count"),
             "--city" => extras.city = value().parse().expect("count"),
+            "--effects" => extras.effects = true,
             "--extent" => extent = size(value()),
             "--repeat" => repeats = value().parse().expect("count"),
             _ => positional.push(argument),
