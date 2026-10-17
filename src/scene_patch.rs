@@ -648,79 +648,102 @@ pub fn dropped_fields(
     raw: &Value,
     document: &SceneDocument,
 ) -> Vec<DroppedField> {
-    let mut found = Vec::new();
-    let Ok(Value::Object(mut kept)) = serde_json::to_value(document) else {
-        return found;
+    use rayon::prelude::*;
+    // The settings alone; entities are compared one by one below.
+    let settings = SceneDocument {
+        format_version: document.format_version,
+        name: document.name.clone(),
+        entities: Vec::new(),
+        render: document.render,
+        simulation: document.simulation,
     };
-    let kept_entities = kept.remove("entities");
-    let mut settings = raw.clone();
-    if let Value::Object(settings) = &mut settings {
-        settings.remove("entities");
+    let mut found = Vec::new();
+    if let Ok(kept) = serde_json::to_value(&settings) {
+        let mut path = String::new();
+        let skip = Some("entities");
+        collect_dropped(raw, &kept, &mut path, skip, None, &mut found);
     }
-    collect_dropped(&settings, &Value::Object(kept), "", None, &mut found);
     let raw_entities = raw.get("entities").and_then(Value::as_array);
-    let kept_entities = kept_entities.as_ref().and_then(Value::as_array);
-    for (index, (raw, kept)) in raw_entities
-        .into_iter()
-        .flatten()
-        .zip(kept_entities.into_iter().flatten())
-        .enumerate()
-    {
-        let (mut raw, mut kept) = (raw.clone(), kept.clone());
-        for value in [&mut raw, &mut kept] {
-            if let Value::Object(object) = value {
-                object.remove("components");
-            }
-        }
-        collect_dropped(&raw, &kept, "", Some(index), &mut found);
-    }
+    let raw_entities = raw_entities.map_or(&[][..], Vec::as_slice);
+    // Each entity's report stays in entity order.
+    found.par_extend(
+        raw_entities
+            .par_iter()
+            .zip(&document.entities)
+            .enumerate()
+            .flat_map_iter(|(index, (raw, entity))| {
+                let mut found = Vec::new();
+                if let Ok(kept) = serde_json::to_value(entity) {
+                    let mut path = String::new();
+                    let skip = Some("components");
+                    collect_dropped(
+                        raw,
+                        &kept,
+                        &mut path,
+                        skip,
+                        Some(index),
+                        &mut found,
+                    );
+                }
+                found
+            }),
+    );
     found
 }
 
+/// Walks `raw` against `kept`, extending `path` in place, and leaves out
+/// the top-level key `skip` on both sides.
 fn collect_dropped(
     raw: &Value,
     kept: &Value,
-    path: &str,
+    path: &mut String,
+    skip: Option<&str>,
     entity: Option<usize>,
     found: &mut Vec<DroppedField>,
 ) {
+    let start = path.len();
     match (raw, kept) {
         (Value::Object(raw), Value::Object(kept)) => {
+            let skipped = |key: &str| Some(key) == skip;
             for (key, value) in raw {
-                let path = format!("{path}/{}", escape(key));
+                if skipped(key) {
+                    continue;
+                }
+                path.push('/');
+                if key.contains(['~', '/']) {
+                    path.push_str(&escape(key));
+                } else {
+                    path.push_str(key);
+                }
                 if let Some(kept) = kept.get(key) {
-                    collect_dropped(value, kept, &path, entity, found);
-                    continue;
-                }
+                    collect_dropped(value, kept, path, None, entity, found);
                 // `null` is how an absent optional section is written.
-                if value.is_null() {
-                    continue;
+                } else if !value.is_null() {
+                    let known = || kept.keys().filter(|known| !skipped(known));
+                    let mut close = known().filter(|known| {
+                        !raw.contains_key(*known)
+                            && edit_distance(key, known) <= 2
+                    });
+                    let suggestion = match (close.next(), close.next()) {
+                        (Some(only), None) => Some(only.clone()),
+                        _ => None,
+                    };
+                    found.push(DroppedField {
+                        entity,
+                        path: path.clone(),
+                        known: known().cloned().collect(),
+                        suggestion,
+                    });
                 }
-                let unset =
-                    kept.keys().filter(|known| !raw.contains_key(*known));
-                let mut close =
-                    unset.filter(|known| edit_distance(key, known) <= 2);
-                let suggestion = match (close.next(), close.next()) {
-                    (Some(only), None) => Some(only.clone()),
-                    _ => None,
-                };
-                found.push(DroppedField {
-                    entity,
-                    path,
-                    known: kept.keys().cloned().collect(),
-                    suggestion,
-                });
+                path.truncate(start);
             }
         }
         (Value::Array(raw), Value::Array(kept)) => {
+            use std::fmt::Write as _;
             for (index, (raw, kept)) in raw.iter().zip(kept).enumerate() {
-                collect_dropped(
-                    raw,
-                    kept,
-                    &format!("{path}/{index}"),
-                    entity,
-                    found,
-                );
+                let _ = write!(path, "/{index}");
+                collect_dropped(raw, kept, path, None, entity, found);
+                path.truncate(start);
             }
         }
         _ => {}
@@ -1131,6 +1154,34 @@ mod tests {
         // `name` is set by the file; nothing else is within two edits.
         assert_eq!(at("/nam").suggestion, None);
         assert_eq!(found.len(), 3, "components are checked on load: {found:?}");
+    }
+
+    #[test]
+    fn dropped_fields_keep_entity_order_and_escape_keys() {
+        let entities: Vec<_> = (0..200)
+            .map(|index| {
+                let mut entity = json!({
+                    "id": format!("00000000-0000-0000-0000-{index:012}"),
+                    "parent": null, "name": format!("Cube {index}")
+                });
+                if index % 50 == 7 {
+                    entity["a/b~"] = json!(index);
+                }
+                entity
+            })
+            .collect();
+        let raw =
+            json!({"format_version": 6, "name": "Main", "entities": entities});
+        let document: SceneDocument =
+            serde_json::from_value(raw.clone()).unwrap();
+        let found: Vec<_> = dropped_fields(&raw, &document)
+            .into_iter()
+            .map(|field| (field.entity, field.path))
+            .collect();
+        let expected: Vec<_> = [7, 57, 107, 157]
+            .map(|index| (Some(index), "/a~1b~0".to_owned()))
+            .into();
+        assert_eq!(found, expected);
     }
 
     const CUBE: &str = "00000000-0000-0000-0000-000000000001";
