@@ -3782,16 +3782,95 @@ pub fn cook_project(root: &Path) -> CliResult {
         Ok(project) => project,
         Err(error) => return project_error(error, root),
     };
+    // An unchanged project skips validating and cooking: the stamp lists
+    // what the last successful cook read and the scene it wrote.
+    let destination = project.root.join(&project.manifest.cooked_scene);
+    let stamp = project.root.join("build/cook-inputs.txt");
+    let inputs = cook_inputs(&project.root, &destination);
+    if let Some(inputs) = &inputs {
+        let current = inputs.clone() + &file_stamp(&destination);
+        if std::fs::read_to_string(&stamp).is_ok_and(|last| last == current) {
+            return CliResult::success(
+                json!({"root": project.root, "source": project.scene_path, "output": destination}),
+            );
+        }
+    }
     let validation = validate_project(root);
     if !validation.ok {
         return validation;
     }
-    let destination = project.root.join(&project.manifest.cooked_scene);
     match cook_scene(&project.scene_path, &destination) {
-        Ok(()) => CliResult::success(
-            json!({"root": project.root, "source": project.scene_path, "output": destination}),
-        ),
+        Ok(()) => {
+            if let Some(inputs) = inputs {
+                let _ = std::fs::create_dir_all(stamp.parent().unwrap_or(root));
+                let _ = crate::runtime::write_atomic(
+                    &stamp,
+                    (inputs + &file_stamp(&destination)).as_bytes(),
+                );
+            }
+            CliResult::success(
+                json!({"root": project.root, "source": project.scene_path, "output": destination}),
+            )
+        }
         Err(error) => scene_error(error, &project.scene_path),
+    }
+}
+
+/// One line naming a file's path, size and modified time, or an empty
+/// string when the file is missing.
+fn file_stamp(file: &Path) -> String {
+    let Ok(metadata) = std::fs::metadata(file) else {
+        return String::new();
+    };
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_nanos());
+    format!("{} {} {modified}\n", file.display(), metadata.len())
+}
+
+/// Stamps of every file a cook reads: the project's files outside
+/// `build/`, `target/`, `.git/` and the `.rusting/` history (except the cooked scene itself) and
+/// the running `rusting` executable.
+// ponytail: files outside the project root (absolute asset or instance
+// paths) are not stamped; hash the cooked scene's references if they matter.
+fn cook_inputs(root: &Path, destination: &Path) -> Option<String> {
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(root.canonicalize().ok()?);
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        if !["build", "target", ".git", ".rusting"]
+            .iter()
+            .any(|skip| path.file_name() == Some(skip.as_ref()))
+        {
+            stamped_files(path, &mut seen, &mut files);
+        }
+    }
+    files.retain(|path| path != destination);
+    files.push(std::env::current_exe().ok()?);
+    files.sort();
+    Some(files.iter().map(|file| file_stamp(file)).collect())
+}
+
+/// Adds `path`, or every file under it when it is a folder. A folder
+/// reached twice (a symbolic link loop or a second link to it) is read
+/// once.
+fn stamped_files(
+    path: PathBuf,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    files: &mut Vec<PathBuf>,
+) {
+    if !path.is_dir() {
+        files.push(path);
+        return;
+    }
+    if !path.canonicalize().is_ok_and(|real| seen.insert(real)) {
+        return;
+    }
+    for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+        stamped_files(entry.path(), seen, files);
     }
 }
 
@@ -6875,6 +6954,52 @@ mod shape_tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn an_unchanged_project_skips_the_cook() {
+        let parent = std::env::temp_dir()
+            .join(format!("rusting-cook-skip-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&parent).unwrap();
+        assert!(new_project(&parent, "Skip", ProjectTemplate::Basic3d).ok);
+        let root = parent.join("Skip");
+        let cooked = root.join("build/main.rscene.bin");
+        let modified =
+            || std::fs::metadata(&cooked).unwrap().modified().unwrap();
+        assert!(cook_project(&root).ok);
+        let first = modified();
+        let bytes = std::fs::read(&cooked).unwrap();
+        assert!(cook_project(&root).ok);
+        assert_eq!(modified(), first, "an unchanged project was cooked again");
+        let scene = root.join("scenes/main.rscene");
+        let text = std::fs::read_to_string(&scene).unwrap();
+        std::fs::write(
+            &scene,
+            text.replacen("\"name\": \"", "\"name\": \"Renamed ", 1),
+        )
+        .unwrap();
+        assert!(cook_project(&root).ok);
+        assert_ne!(
+            std::fs::read(&cooked).unwrap(),
+            bytes,
+            "a scene edit was not cooked"
+        );
+        std::fs::remove_file(&cooked).unwrap();
+        assert!(cook_project(&root).ok);
+        assert!(
+            cooked.is_file(),
+            "a deleted cooked scene was not cooked again"
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, root.join("assets/loop"))
+                .unwrap();
+            assert!(
+                cook_project(&root).ok,
+                "a symbolic link loop broke the cook"
+            );
+        }
+        let _ = std::fs::remove_dir_all(parent);
+    }
 
     #[test]
     fn an_unknown_export_preset_fails_and_names_the_known_ones() {

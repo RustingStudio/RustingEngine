@@ -11,6 +11,7 @@
 - Camera screens upload moving objects once per frame instead of once per screen (6 screens over 5000 bears: 9.3 to 2.2 MB a frame).
 - `rusting validate` is about 3x faster on big scenes: 1.5 s to 0.5 s for 50,000 objects.
 - New projects build in seconds once one project has built the engine: the CLI and editor share one engine build per engine version in `~/.cache/rusting/build-<version>` (second project's first `rusting run` 118 s to 1.9 s, its `target/` 1.9 GB to 46 MB).
+- `rusting run`, `test` and `cook` skip validating and cooking when no project file changed since the last cook (10,000-object scene: cook 140 ms to 1 ms, warm `run --ticks 1` 462 to 312 ms).
 - Spawning many named objects from game code no longer slows down with each object: 100,000 cubes spawn in 0.26 s instead of 10.7 s.
 
 ## [2.5.7] - 2026-10-16
