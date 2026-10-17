@@ -2610,3 +2610,155 @@ fn added_model_skin_joints_follow_renamed_nodes() {
     assert_eq!(lines.len(), 4);
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+/// What [`editor_timings`] measured, in milliseconds and bytes.
+#[derive(Debug)]
+struct EditorTimings {
+    save: f64,
+    load: f64,
+    /// Median of 20 idle frames: GUI build plus tessellation, the part of
+    /// the binary's frame that `CpuFrameTimings::editor` times.
+    idle_frame: f64,
+    /// The Inspector's snapshot, one Transform change and its Undo step.
+    edit: f64,
+    /// The frame that runs a queued Undo of that edit.
+    undo_frame: f64,
+    /// JSON size of the Undo snapshots after 100 edits.
+    history_bytes: usize,
+}
+
+/// Times an editor holding `count` saved cubes: save, load, an idle frame,
+/// one Inspector edit and its Undo, and the history size after 100 edits.
+fn editor_timings(count: usize) -> EditorTimings {
+    use std::time::Instant;
+    let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+    let folder = std::env::temp_dir()
+        .join(format!("rusting-editor-timing-{}", uuid::Uuid::new_v4()));
+    let path = folder.join("main.rscene");
+    let mut app = App::new();
+    app.add_plugin(crate::AssetPlugin).unwrap();
+    app.add_plugin(crate::runtime::RenderExtractPlugin).unwrap();
+    app.add_plugin(EditorPlugin).unwrap();
+    let (mesh, material) = {
+        let assets = app.world().resource::<AssetServer>();
+        (
+            assets.builtin_primitive(crate::assets::PrimitiveShape::Cube),
+            assets.fallback_material,
+        )
+    };
+    let side = (count as f32).sqrt().ceil() as usize;
+    for index in 0..count {
+        app.spawn((
+            SceneId(uuid::Uuid::new_v4()),
+            Name(format!("Object {index}")),
+            Transform::new([(index % side) as f32, 0.0, (index / side) as f32]),
+            MeshRenderer {
+                mesh,
+                material,
+                cast_shadows: true,
+                receive_shadows: true,
+            },
+        ));
+    }
+    let mut state = EditorState::default();
+    let start = Instant::now();
+    save_editor_scene(app.world_mut(), &state, &path).unwrap();
+    let save = ms(start);
+    let start = Instant::now();
+    let loaded = load_editor_scene(app.world_mut(), &mut state, &path).unwrap();
+    let load = ms(start);
+    assert_eq!(loaded, count);
+    std::fs::remove_dir_all(folder).unwrap();
+
+    let first = |app: &mut App| {
+        let world = app.world_mut();
+        world
+            .query::<(Entity, &Name)>()
+            .iter(world)
+            .find(|(_, name)| name.0 == "Object 0")
+            .map(|(entity, _)| entity)
+            .unwrap()
+    };
+    let selected = first(&mut app);
+    state.selected = Some(selected);
+    state.selection = vec![selected];
+    app.insert_resource(state);
+    let context = Context::default();
+    let frame = |app: &mut App| {
+        let start = Instant::now();
+        let output = context.run(egui::RawInput::default(), |context| {
+            draw_editor_view(app.world_mut(), context);
+        });
+        let _ = context.tessellate(output.shapes, output.pixels_per_point);
+        ms(start)
+    };
+    frame(&mut app);
+    let mut idle: Vec<f64> = (0..20).map(|_| frame(&mut app)).collect();
+    idle.sort_by(f64::total_cmp);
+    let idle_frame = idle[idle.len() / 2];
+
+    // The Inspector's path: snapshot, write the field, close the step.
+    let edit_once = |app: &mut App, x: f32| {
+        let world = app.world_mut();
+        let document =
+            scene_document(world, "Inspector Undo Snapshot").unwrap();
+        let entity = world.resource::<EditorState>().selected.unwrap();
+        world.get_mut::<Transform>(entity).unwrap().position[0] = x;
+        world.resource_mut::<EditorHistory>().push_undo(document);
+    };
+    let start = Instant::now();
+    edit_once(&mut app, 100.0);
+    let edit = ms(start);
+    app.world_mut()
+        .resource_mut::<EditorCommandQueue>()
+        .0
+        .push(EditorAction::Undo);
+    let undo_frame = frame(&mut app);
+    let restored = first(&mut app);
+    assert_eq!(
+        app.world().get::<Transform>(restored).unwrap().position[0],
+        0.0
+    );
+
+    for edit in 0..EditorHistory::MAX_SNAPSHOTS {
+        edit_once(&mut app, edit as f32 + 1.0);
+    }
+    let history = app.world().resource::<EditorHistory>();
+    assert_eq!(history.undo.len(), EditorHistory::MAX_SNAPSHOTS);
+    let history_bytes = history
+        .undo
+        .iter()
+        .map(|document| serde_json::to_vec(document).unwrap().len())
+        .sum();
+    EditorTimings {
+        save,
+        load,
+        idle_frame,
+        edit,
+        undo_frame,
+        history_bytes,
+    }
+}
+
+#[test]
+fn editor_timings_cover_save_load_edit_undo_and_history() {
+    let timings = editor_timings(50);
+    assert!(timings.history_bytes > 0);
+    for ms in [
+        timings.save,
+        timings.load,
+        timings.idle_frame,
+        timings.edit,
+        timings.undo_frame,
+    ] {
+        assert!(ms.is_finite() && ms >= 0.0);
+    }
+}
+
+/// The M3g measurement; run it in release:
+/// `cargo test --release --lib editor_timings_on_10k -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing run on a 10K-entity scene"]
+fn editor_timings_on_10k_entities() {
+    println!("{:?}", editor_timings(10_000));
+}
