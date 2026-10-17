@@ -2685,17 +2685,26 @@ impl SceneRenderer {
             // Pending entries are in submission order, so a later completed
             // one overwrites an earlier one.
             let pending = self.pending_cull.remove(index);
+            // `is_signaled` leaves the frame's buffers locked; a wait on the
+            // signaled fence returns at once and releases them.
+            let _ = pending.fence.wait(Some(Duration::ZERO));
             let mut visible = 0;
             let mut triangles = 0;
+            let mut read_all = true;
             for commands in &pending.commands {
                 let Ok(commands) = commands.read() else {
-                    continue;
+                    read_all = false;
+                    break;
                 };
                 for command in commands.iter() {
                     visible += command.instance_count as usize;
                     triangles += u64::from(command.index_count / 3)
                         * u64::from(command.instance_count);
                 }
+            }
+            // A partial sum would read as culled; keep the last full frame.
+            if !read_all {
+                continue;
             }
             self.gpu_culled_triangles = triangles;
             // Occlusion frames add the pyramid and the late cull.
@@ -20700,6 +20709,24 @@ mod tests {
         );
         assert_eq!(counters.visible_instances, 3);
         assert!(counters.dispatches >= 1, "{counters:?}");
+        // A frame nobody waited on: its fence has signaled, but vulkano
+        // keeps the indirect buffers locked until a wait or cleanup.
+        let before = scene.now();
+        let unwaited =
+            scene.render(before).then_signal_fence_and_flush().unwrap();
+        scene
+            .renderer
+            .queue
+            .with(|mut queue| queue.wait_idle())
+            .unwrap();
+        let stats = scene.renderer.culling_stats();
+        assert_eq!(
+            (stats.visible, stats.culled),
+            (3, 1),
+            "a signaled frame reads back its counts"
+        );
+        assert_eq!(scene.renderer.render_counters().visible_instances, 3);
+        unwaited.wait(None).unwrap();
 
         // Centered on the GPU body, the same batch keeps only the body, and
         // it draws from its visible-list slot at the GPU position. The

@@ -1137,7 +1137,7 @@ spot maps to an existing item, so these are evidence, not new items:
 The main thread spends its other samples in the NVIDIA driver's wait
 (`pthread_rwlock_trywrlock`), because this run is GPU-bound.
 
-- [ ] **P1 GPU-cull counters drop to 0 when a readback is still locked.**
+- [x] **P1 GPU-cull counters drop to 0 when a readback is still locked.**
   - The problem: `collect_cull_readbacks` (`scene_renderer.rs:2607-2620`)
     skips a draw-command buffer whose `read()` fails, then stores the sum
     anyway. vulkano keeps the GPU write lock until the frame's future is
@@ -1151,6 +1151,19 @@ The main thread spends its other samples in the NVIDIA driver's wait
     fails; take only fully read frames.
   - Gate: a unit or GPU test where a locked readback keeps the previous
     count; the 10K perf line never shows `triangles 0`.
+  - Done: `FenceSignalFuture::is_signaled` only polls the fence; the
+    buffers stay locked until a wait or cleanup. `collect_cull_readbacks`
+    now calls `wait(Some(Duration::ZERO))` on the signaled fence, which
+    returns at once and releases them, and if a read still fails it keeps
+    the last full frame instead of storing a partial sum.
+    `RUSTING_PERF=1 RUSTING_QUIT_AFTER_MS=20000 physics_bench falling 10000`
+    (`target/perf-loop/p1-{before,after}.out`, `strata` on the GPU): before,
+    16 of 18 perf lines show `triangles 0`; after, 20 of 20 show
+    `triangles 120012`. Frame rate is unchanged within the noise. Test:
+    `gpu_culling_counts_visible_instances_from_gpu_transforms_into_indirect_draws`
+    now renders a frame it does not wait on, idles the queue, and expects
+    (visible, culled) (3, 1); without the fix it reads (0, 4). Full check
+    passed (2687 tests).
 
 ### Sweep 2 (2026-10-16, after M2g-M2j)
 
@@ -1284,3 +1297,4 @@ of `post_effects.rs` found only `Arc` clones.
 - 2026-10-17 01:20 P5 done (light loop skips zero-attenuation lights; Scene at 256 lights 5.17 to 3.67 ms), commit follows a233240; next P4.
 - 2026-10-17 01:35 P4 split into P4a-P4b; P4a done (feed uploads counted: 7.75 MB a frame for 6 feeds against 1.53 MB in the main view), commit follows a15ff8b; next P4b.
 - 2026-10-17 02:05 P4b done (feeds share the moved-instance upload: feed upload 7.75 to 2.13 MB a frame, `screens` 3.07 to 2.71 ms); P4 blocked on the 25% gate (owner decision on shared shadows); commit follows c984bb5; next P1.
+- 2026-10-17 02:35 P1 done (GPU-cull counters: a zero wait on the signaled fence releases the readback; 10K perf lines 16/18 `triangles 0` to 0/20), commit follows dcaf617; next P2.
