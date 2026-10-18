@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use super::post_effects::{
@@ -1175,9 +1175,21 @@ struct PreparedMesh {
 }
 
 impl PreparedMesh {
-    /// Vertex and index views of the whole page the mesh lives in.
-    fn page(&self) -> (Subbuffer<[SceneVertex]>, Subbuffer<[u32]>) {
-        let page = Subbuffer::new(self.vertices.buffer().clone());
+    /// Vertex and index views of the page the mesh lives in. The open page
+    /// (`open`: its buffer and filled bytes) binds only its filled part, so
+    /// a later frame can write new meshes past it while this one is still
+    /// in flight.
+    fn page(
+        &self,
+        open: Option<&(Weak<Buffer>, DeviceSize)>,
+    ) -> (Subbuffer<[SceneVertex]>, Subbuffer<[u32]>) {
+        let buffer = self.vertices.buffer();
+        let mut page = Subbuffer::new(buffer.clone());
+        if let Some((_, filled)) = open.filter(|(open, _)| {
+            std::ptr::eq(open.as_ptr(), Arc::as_ptr(buffer))
+        }) {
+            page = page.slice(..*filled);
+        }
         (page.clone().reinterpret(), page.reinterpret())
     }
 
@@ -1200,57 +1212,66 @@ impl PreparedMesh {
     }
 }
 
-/// Byte alignment of a mesh's vertices in its page: what storage views of
-/// a skinned copy need on any device, and a whole number of vertices.
+/// Byte alignment of a mesh in its page: what storage views of a skinned
+/// copy need on any device, a whole number of vertices, and the largest
+/// non-coherent atom, so writing a mesh never touches a neighbour's bytes.
 const MESH_PAGE_ALIGN: DeviceSize = 256;
 
-/// Largest shared mesh page; a bigger mesh gets a page of its own. A page
-/// frees once every mesh in it is replaced or dropped.
-// ponytail: pages never compact, so one long-lived mesh keeps its page's
-// replaced neighbours allocated; repack pages if streaming worlds grow.
+/// Size of the first shared mesh page; each later one doubles, up to
+/// [`MESH_PAGE_BYTES`].
+const MESH_PAGE_MIN: DeviceSize = 1 << 20;
+
+/// Largest shared mesh page; a bigger mesh gets a page of its own.
 const MESH_PAGE_BYTES: DeviceSize = 16 << 20;
 
-/// One mesh page per entry: the indices into `sizes` it holds, each mesh's
-/// vertex and index byte offsets, and the page size. `sizes` are vertex and
-/// index bytes per mesh; vertices start aligned to [`MESH_PAGE_ALIGN`] and
-/// indices follow them.
-#[allow(clippy::type_complexity)]
-fn mesh_pages(
+/// Places meshes of vertex and index bytes `sizes` in `pages` (size and
+/// filled bytes of each) and returns each mesh's page and byte offset,
+/// a multiple of [`MESH_PAGE_ALIGN`]; indices follow the vertices. Meshes
+/// fill the open page, `open`, in order. One that does not fit opens a new
+/// page twice the size of the last, or as big as what is left to place,
+/// from [`MESH_PAGE_MIN`] to [`MESH_PAGE_BYTES`]; a mesh bigger than that
+/// gets a page of its own.
+fn place_meshes(
+    pages: &mut Vec<(DeviceSize, DeviceSize)>,
+    open: &mut Option<usize>,
     sizes: &[(DeviceSize, DeviceSize)],
-) -> Vec<(
-    std::ops::Range<usize>,
-    Vec<(DeviceSize, DeviceSize)>,
-    DeviceSize,
-)> {
-    let mut pages = Vec::new();
-    let mut start = 0;
-    let mut offsets = Vec::new();
-    let mut cursor: DeviceSize = 0;
-    for (index, &(vertex_bytes, index_bytes)) in sizes.iter().enumerate() {
-        let vertex = cursor.next_multiple_of(MESH_PAGE_ALIGN);
-        if index > start
-            && vertex + vertex_bytes + index_bytes > MESH_PAGE_BYTES
-        {
-            pages.push((
-                start..index,
-                std::mem::take(&mut offsets),
-                cursor.next_multiple_of(MESH_PAGE_ALIGN),
-            ));
-            start = index;
-            cursor = 0;
-        }
-        let vertex = cursor.next_multiple_of(MESH_PAGE_ALIGN);
-        offsets.push((vertex, vertex + vertex_bytes));
-        cursor = vertex + vertex_bytes + index_bytes;
-    }
-    if start < sizes.len() {
-        pages.push((
-            start..sizes.len(),
-            offsets,
-            cursor.next_multiple_of(MESH_PAGE_ALIGN),
-        ));
-    }
-    pages
+) -> Vec<(usize, DeviceSize)> {
+    let aligned = |&(vertex, index): &(DeviceSize, DeviceSize)| {
+        (vertex + index).next_multiple_of(MESH_PAGE_ALIGN)
+    };
+    let mut left: DeviceSize = sizes
+        .iter()
+        .map(aligned)
+        .filter(|&bytes| bytes <= MESH_PAGE_BYTES)
+        .sum();
+    sizes
+        .iter()
+        .map(|size| {
+            let bytes = aligned(size);
+            let page = match *open {
+                _ if bytes > MESH_PAGE_BYTES => {
+                    pages.push((bytes, 0));
+                    pages.len() - 1
+                }
+                Some(page) if pages[page].1 + bytes <= pages[page].0 => page,
+                last => {
+                    let last = last.map_or(0, |page| pages[page].0);
+                    let size = (2 * last)
+                        .max(left)
+                        .clamp(MESH_PAGE_MIN, MESH_PAGE_BYTES);
+                    pages.push((size, 0));
+                    *open = Some(pages.len() - 1);
+                    pages.len() - 1
+                }
+            };
+            if bytes <= MESH_PAGE_BYTES {
+                left -= bytes;
+            }
+            let offset = pages[page].1;
+            pages[page].1 += bytes;
+            (page, offset)
+        })
+        .collect()
 }
 
 /// Consecutive instances that share one mesh and material.
@@ -2130,6 +2151,9 @@ pub struct SceneRenderer {
     /// [`transient_upload_budget`].
     instance_budget: DeviceSize,
     prepared_meshes: HashMap<u64, PreparedMesh>,
+    /// The mesh page new meshes fill and its filled bytes. Held weakly, so
+    /// it frees with its last mesh like any other page.
+    open_page: Option<(Weak<Buffer>, DeviceSize)>,
     prepared_meshes_revision: (u64, u64),
     /// `lod_signature` `visible_meshes` was collected with.
     prepared_meshes_lods: Vec<(u64, u64)>,
@@ -2609,6 +2633,7 @@ impl SceneRenderer {
             depth_prepass_framebuffer,
             depth_extent: initial_extent,
             prepared_meshes: HashMap::new(),
+            open_page: None,
             prepared_meshes_revision: (0, 0),
             prepared_meshes_lods: Vec::new(),
             visible_meshes: Vec::new(),
@@ -5045,10 +5070,15 @@ impl SceneRenderer {
                     .collect(),
                 )
                 .map_err(|error| SceneRenderError(error.to_string()))?;
-            // With multi-draw, a cascade's casters draw one call per page.
-            let mut merged: Vec<(&PreparedMesh, DrawIndexedIndirectCommand)> =
-                Vec::new();
+            // With multi-draw, a cascade's casters draw one call per page
+            // and pipeline.
+            let mut merged: Vec<(
+                &Arc<GraphicsPipeline>,
+                &PreparedMesh,
+                DrawIndexedIndirectCommand,
+            )> = Vec::new();
             for batch in &render_instances.batches {
+                let pipeline = &self.shadow_pipeline;
                 let (runs, level) = shadow_runs(
                     batch.first_instance,
                     batch.instance_count,
@@ -5098,7 +5128,11 @@ impl SceneRenderer {
                             &recorded,
                             mesh.indices.len() / 3 * u64::from(count),
                         );
-                        merged.push((mesh, mesh.command(count, first)));
+                        merged.push((
+                            pipeline,
+                            mesh,
+                            mesh.command(count, first),
+                        ));
                     }
                     continue;
                 }
@@ -5132,6 +5166,11 @@ impl SceneRenderer {
             if merged.is_empty() {
                 continue;
             }
+            // Depth-only casters draw in any order, so each pipeline's
+            // casters on one page draw in one call.
+            merged.sort_by_key(|(pipeline, mesh, _)| {
+                (Arc::as_ptr(pipeline), Arc::as_ptr(mesh.vertices.buffer()))
+            });
             let draw_commands = self
                 .instance_allocator
                 .allocate_slice::<DrawIndexedIndirectCommand>(
@@ -5142,19 +5181,30 @@ impl SceneRenderer {
                 let mut write = draw_commands
                     .write()
                     .map_err(|error| SceneRenderError(error.to_string()))?;
-                for (slot, (_, command)) in write.iter_mut().zip(&merged) {
+                for (slot, (.., command)) in write.iter_mut().zip(&merged) {
                     *slot = *command;
                 }
             }
+            let mut bound = &self.shadow_pipeline;
             let mut start = 0;
             for end in 1..=merged.len() {
-                let page = merged[start].0.vertices.buffer();
+                let (pipeline, mesh, _) = merged[start];
                 if end < merged.len()
-                    && Arc::ptr_eq(merged[end].0.vertices.buffer(), page)
+                    && Arc::ptr_eq(merged[end].0, pipeline)
+                    && Arc::ptr_eq(
+                        merged[end].1.vertices.buffer(),
+                        mesh.vertices.buffer(),
+                    )
                 {
                     continue;
                 }
-                let (vertices, indices) = merged[start].0.page();
+                if !Arc::ptr_eq(pipeline, bound) {
+                    commands
+                        .bind_pipeline_graphics(pipeline.clone())
+                        .map_err(|error| SceneRenderError(error.to_string()))?;
+                    bound = pipeline;
+                }
+                let (vertices, indices) = mesh.page(self.open_page.as_ref());
                 commands
                     .bind_vertex_buffers(0, vertices)
                     .map_err(|error| SceneRenderError(error.to_string()))?
@@ -5428,7 +5478,8 @@ impl SceneRenderer {
                         continue;
                     };
                     if !same_page {
-                        let (vertices, indices) = mesh.page();
+                        let (vertices, indices) =
+                            mesh.page(self.open_page.as_ref());
                         commands
                             .bind_vertex_buffers(0, (vertices, list.clone()))
                             .map_err(|error| {
@@ -7517,6 +7568,18 @@ impl SceneRenderer {
             self.prepared_meshes_revision = revision;
             self.prepared_meshes_lods = lods;
         }
+        // Meshes removed from the server free their GPU copies. In-flight
+        // command buffers keep their own references until they complete.
+        let visible = &self.visible_meshes;
+        let cached = self.prepared_meshes.len();
+        self.prepared_meshes.retain(|_, prepared| {
+            assets.meshes.contains(prepared.handle)
+                || visible.contains(&prepared.handle)
+        });
+        let removed = self.prepared_meshes.len() < cached;
+        let skinned = |mesh: Handle<MeshAsset>| {
+            render_world.skin_jobs.iter().any(|job| job.mesh == mesh)
+        };
         let mut stale = Vec::new();
         for mesh_handle in self.visible_meshes.iter().copied() {
             let revision = assets.meshes.revision(mesh_handle).unwrap_or(0);
@@ -7534,72 +7597,151 @@ impl SceneRenderer {
                 .ok_or_else(|| {
                     SceneRenderError("fallback mesh is missing".into())
                 })?;
-            let skinned = render_world
-                .skin_jobs
-                .iter()
-                .any(|job| job.mesh == mesh_handle);
-            stale.push((mesh_handle, mesh, revision, skinned));
+            stale.push((mesh_handle, mesh, revision, skinned(mesh_handle)));
         }
-        // GPU skinning rewrites its copy every frame, so each skinned mesh
-        // gets a page of its own; the rest of this frame's uploads share.
-        let (skinned, fixed): (Vec<_>, Vec<_>) =
-            stale.into_iter().partition(|(.., skinned)| *skinned);
-        let sizes = |group: &[(_, &MeshAsset, _, _)]| {
-            group
-                .iter()
-                .map(|(_, mesh, ..)| {
-                    (
-                        (mesh.vertices.len() * size_of::<SceneVertex>())
-                            as DeviceSize,
-                        (mesh.indices.len() * size_of::<u32>()) as DeviceSize,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut pages = mesh_pages(&sizes(&fixed));
-        for (index, size) in sizes(&skinned).into_iter().enumerate() {
-            pages.push((
-                index + fixed.len()..index + fixed.len() + 1,
-                vec![(0, size.0)],
-                (size.0 + size.1).next_multiple_of(MESH_PAGE_ALIGN),
-            ));
-        }
-        let stale = [fixed, skinned].concat();
-        for (range, offsets, size) in pages {
-            let group = &stale[range];
-            let name = match group {
-                [(handle, ..)] => asset_name(
-                    "Mesh",
-                    handle.key(),
-                    assets.meshes.path(*handle),
-                ),
-                _ => format!("Mesh page of {} meshes", group.len()),
-            };
-            let prepared = self.prepare_mesh_page(group, &offsets, size)?;
-            name_object(&**prepared[0].vertices.buffer(), &name);
-            self.counters.upload(Upload::Assets, size);
-            for (mut prepared, (.., skinned)) in prepared.into_iter().zip(group)
-            {
-                // A GPU-skinned copy moves without changing its revision, so
-                // its cooked bounds would cull it wrongly.
-                // ponytail: never culled; bound by the joints if that costs.
-                if *skinned {
-                    prepared.bounds = None;
-                }
-                self.prepared_meshes.insert(prepared.handle.key(), prepared);
+        self.upload_meshes(&stale, assets)?;
+        if !stale.is_empty() || removed {
+            // Edited and removed meshes leave gaps in their pages. Once a
+            // page other than the open one is under a quarter live, its
+            // meshes move to the open page and the page frees.
+            let mut live = HashMap::<*const Buffer, DeviceSize>::new();
+            for mesh in self.prepared_meshes.values() {
+                *live
+                    .entry(Arc::as_ptr(mesh.vertices.buffer()))
+                    .or_default() += mesh.vertices.size() + mesh.indices.size();
             }
+            let open = self.open_page.as_ref().map(|(page, _)| page.as_ptr());
+            let mut moved = self
+                .prepared_meshes
+                .values()
+                .filter(|mesh| {
+                    let page = mesh.vertices.buffer();
+                    Some(Arc::as_ptr(page)) != open
+                        && live[&Arc::as_ptr(page)] * 4 < page.size()
+                        && !skinned(mesh.handle)
+                })
+                .filter_map(|mesh| {
+                    let revision =
+                        assets.meshes.revision(mesh.handle).unwrap_or(0);
+                    Some((
+                        mesh.handle,
+                        assets.meshes.get(mesh.handle)?,
+                        revision,
+                        false,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            moved.sort_unstable_by_key(|(mesh, ..)| mesh.key());
+            self.upload_meshes(&moved, assets)?;
         }
         self.capacity.missing_meshes = self
             .visible_meshes
             .iter()
             .filter(|mesh| !assets.meshes.contains(**mesh))
             .count();
-        // Meshes removed from the server free their GPU buffers. In-flight
-        // command buffers keep their own references until they complete.
-        let visible = &self.visible_meshes;
-        self.prepared_meshes.retain(|_, prepared| {
-            assets.meshes.contains(prepared.handle)
-                || visible.contains(&prepared.handle)
+        Ok(())
+    }
+
+    /// Uploads `meshes` (handle, data, revision and whether GPU skinning
+    /// rewrites it) into the open mesh page and new pages, as
+    /// [`place_meshes`] lays them out. A skinned mesh gets a page of its
+    /// own, since GPU skinning rewrites its copy every frame.
+    fn upload_meshes(
+        &mut self,
+        meshes: &[(Handle<MeshAsset>, &MeshAsset, u64, bool)],
+        assets: &AssetServer,
+    ) -> Result<(), SceneRenderError> {
+        if meshes.is_empty() {
+            return Ok(());
+        }
+        let error = |error: &dyn Display| SceneRenderError(error.to_string());
+        let mut buffers = Vec::new();
+        let mut pages = Vec::new();
+        let mut open = None;
+        if let Some((page, filled)) = &self.open_page {
+            if let Some(page) = page.upgrade() {
+                pages.push((page.size(), *filled));
+                buffers.push(Subbuffer::new(page));
+                open = Some(0);
+            }
+        }
+        let bytes = |mesh: &MeshAsset| {
+            (
+                (mesh.vertices.len() * size_of::<SceneVertex>()) as DeviceSize,
+                (mesh.indices.len() * size_of::<u32>()) as DeviceSize,
+            )
+        };
+        let (skinned, fixed): (Vec<&(_, &MeshAsset, _, _)>, Vec<_>) =
+            meshes.iter().partition(|(.., skinned)| *skinned);
+        let mut placed = place_meshes(
+            &mut pages,
+            &mut open,
+            &fixed
+                .iter()
+                .map(|(_, mesh, ..)| bytes(mesh))
+                .collect::<Vec<_>>(),
+        );
+        for (_, mesh, ..) in &skinned {
+            let (vertex, index) = bytes(mesh);
+            let size = (vertex + index).next_multiple_of(MESH_PAGE_ALIGN);
+            pages.push((size, size));
+            placed.push((pages.len() - 1, 0));
+        }
+        let meshes = [fixed, skinned].concat();
+        for (page, &(size, _)) in pages.iter().enumerate().skip(buffers.len()) {
+            // Storage too: GPU skinning writes deformed copies in place.
+            let buffer = Buffer::new_slice::<u8>(
+                self.memory_allocator.clone(),
+                BufferCreateInfo {
+                    usage: BufferUsage::VERTEX_BUFFER
+                        | BufferUsage::INDEX_BUFFER
+                        | BufferUsage::STORAGE_BUFFER,
+                    ..Default::default()
+                },
+                AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                        | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                    ..Default::default()
+                },
+                size,
+            )
+            .map_err(|e| error(&e))?;
+            let mut held = meshes
+                .iter()
+                .zip(&placed)
+                .filter(|(_, placed)| placed.0 == page);
+            let name = match (held.next(), held.next()) {
+                (Some(((handle, ..), _)), None) if open != Some(page) => {
+                    asset_name(
+                        "Mesh",
+                        handle.key(),
+                        assets.meshes.path(*handle),
+                    )
+                }
+                _ => "Mesh page".into(),
+            };
+            name_object(&**buffer.buffer(), &name);
+            buffers.push(buffer);
+        }
+        for (&&(handle, mesh, revision, skinned), &(page, offset)) in
+            meshes.iter().zip(&placed)
+        {
+            let mut prepared =
+                write_mesh(&buffers[page], offset, handle, mesh, revision)?;
+            // A GPU-skinned copy moves without changing its revision, so
+            // its cooked bounds would cull it wrongly.
+            // ponytail: never culled; bound by the joints if that costs.
+            if skinned {
+                prepared.bounds = None;
+            }
+            self.counters.upload(
+                Upload::Assets,
+                prepared.vertices.size() + prepared.indices.size(),
+            );
+            self.prepared_meshes.insert(handle.key(), prepared);
+        }
+        self.open_page = open.map(|page| {
+            (Arc::downgrade(buffers[page].buffer()), pages[page].1)
         });
         Ok(())
     }
@@ -9145,87 +9287,6 @@ impl SceneRenderer {
         Ok(())
     }
 
-    /// Uploads `group` into one page at `offsets` (vertex and index byte
-    /// offsets per mesh, from [`mesh_pages`]) and returns its meshes.
-    fn prepare_mesh_page(
-        &self,
-        group: &[(Handle<MeshAsset>, &MeshAsset, u64, bool)],
-        offsets: &[(DeviceSize, DeviceSize)],
-        size: DeviceSize,
-    ) -> Result<Vec<PreparedMesh>, SceneRenderError> {
-        let error = |error: &dyn Display| SceneRenderError(error.to_string());
-        // Storage too: GPU skinning writes deformed copies in place.
-        let page = Buffer::new_slice::<u8>(
-            self.memory_allocator.clone(),
-            BufferCreateInfo {
-                usage: BufferUsage::VERTEX_BUFFER
-                    | BufferUsage::INDEX_BUFFER
-                    | BufferUsage::STORAGE_BUFFER,
-                ..Default::default()
-            },
-            AllocationCreateInfo {
-                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
-                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
-                ..Default::default()
-            },
-            size,
-        )
-        .map_err(|e| error(&e))?;
-        group
-            .iter()
-            .zip(offsets)
-            .map(|(&(handle, mesh, source_revision, _), &(vertex, index))| {
-                if mesh.vertices.is_empty() || mesh.indices.is_empty() {
-                    return Err(SceneRenderError(
-                        "a mesh needs vertices and indices".into(),
-                    ));
-                }
-                let vertex_bytes =
-                    (mesh.vertices.len() * size_of::<SceneVertex>()) as u64;
-                let index_bytes =
-                    (mesh.indices.len() * size_of::<u32>()) as u64;
-                let vertices = page
-                    .clone()
-                    .slice(vertex..vertex + vertex_bytes)
-                    .reinterpret::<[SceneVertex]>();
-                let indices = page
-                    .clone()
-                    .slice(index..index + index_bytes)
-                    .reinterpret::<[u32]>();
-                for (slot, vertex) in vertices
-                    .write()
-                    .map_err(|e| error(&e))?
-                    .iter_mut()
-                    .zip(&mesh.vertices)
-                {
-                    *slot = SceneVertex {
-                        position: vertex.position,
-                        normal: vertex.normal,
-                        uv: vertex.uv,
-                        tangent: vertex.tangent,
-                        color: vertex.color,
-                    };
-                }
-                indices
-                    .write()
-                    .map_err(|e| error(&e))?
-                    .copy_from_slice(&mesh.indices);
-                Ok(PreparedMesh {
-                    handle,
-                    vertices,
-                    indices,
-                    source_revision,
-                    bounds: crate::runtime::picking::mesh_bounds(mesh).map(
-                        |(min, max)| RenderBounds::Aabb {
-                            min: min.into(),
-                            max: max.into(),
-                        },
-                    ),
-                })
-            })
-            .collect()
-    }
-
     /// Recreates the scene targets for a new extent or sample count. With
     /// more than one sample, the multisampled targets resolve into `hdr` and
     /// `depth`, so tone mapping, editor lines, and the depth pyramid always
@@ -9915,6 +9976,65 @@ fn draw_instances(
         .map_err(|error| SceneRenderError(error.to_string()))?;
     }
     Ok(())
+}
+
+/// Writes `mesh` into `page` at byte `offset`, vertices first and indices
+/// right after them. Each write locks only the mesh's own range, which no
+/// in-flight frame reads: [`PreparedMesh::page`] binds the open page only
+/// up to the meshes already in it.
+fn write_mesh(
+    page: &Subbuffer<[u8]>,
+    offset: DeviceSize,
+    handle: Handle<MeshAsset>,
+    mesh: &MeshAsset,
+    source_revision: u64,
+) -> Result<PreparedMesh, SceneRenderError> {
+    let error = |error: &dyn Display| SceneRenderError(error.to_string());
+    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+        return Err(SceneRenderError(
+            "a mesh needs vertices and indices".into(),
+        ));
+    }
+    let index =
+        offset + (mesh.vertices.len() * size_of::<SceneVertex>()) as u64;
+    let vertices = page
+        .clone()
+        .slice(offset..index)
+        .reinterpret::<[SceneVertex]>();
+    let indices = page
+        .clone()
+        .slice(index..index + (mesh.indices.len() * size_of::<u32>()) as u64)
+        .reinterpret::<[u32]>();
+    for (slot, vertex) in vertices
+        .write()
+        .map_err(|e| error(&e))?
+        .iter_mut()
+        .zip(&mesh.vertices)
+    {
+        *slot = SceneVertex {
+            position: vertex.position,
+            normal: vertex.normal,
+            uv: vertex.uv,
+            tangent: vertex.tangent,
+            color: vertex.color,
+        };
+    }
+    indices
+        .write()
+        .map_err(|e| error(&e))?
+        .copy_from_slice(&mesh.indices);
+    Ok(PreparedMesh {
+        handle,
+        vertices,
+        indices,
+        source_revision,
+        bounds: crate::runtime::picking::mesh_bounds(mesh).map(|(min, max)| {
+            RenderBounds::Aabb {
+                min: min.into(),
+                max: max.into(),
+            }
+        }),
+    })
 }
 
 /// Draws the commands `draws` of `draw_commands` in as few calls as the
@@ -14257,17 +14377,42 @@ mod tests {
     }
 
     #[test]
-    fn mesh_pages_align_vertices_and_split_at_the_page_size() {
-        let big = MESH_PAGE_BYTES - 1000;
-        let pages = mesh_pages(&[(640, 36), (64, 12), (big, 400), (2048, 0)]);
+    fn place_meshes_fill_the_open_page_then_open_a_bigger_one() {
+        // A first mesh opens the smallest page.
+        let (mut pages, mut open) = (Vec::new(), None);
+        assert_eq!(place_meshes(&mut pages, &mut open, &[(64, 12)]), [(0, 0)]);
+        assert_eq!((pages, open), (vec![(MESH_PAGE_MIN, 256)], Some(0)));
+        // Later meshes fill the open page; one that does not fit opens a
+        // page twice as big, and later ones fill that. A mesh above the
+        // page size gets an exact page and leaves the open page open.
+        let mut pages = vec![(MESH_PAGE_MIN, 512)];
+        let mut open = Some(0);
+        let big = MESH_PAGE_BYTES + 1;
+        let placed = place_meshes(
+            &mut pages,
+            &mut open,
+            &[(640, 36), (MESH_PAGE_MIN, 0), (big, 0), (64, 12)],
+        );
+        assert_eq!(placed, [(0, 512), (1, 0), (2, 0), (1, MESH_PAGE_MIN)]);
+        let exact = big.next_multiple_of(MESH_PAGE_ALIGN);
         assert_eq!(
             pages,
-            vec![
-                (0..2, vec![(0, 640), (768, 832)], 1024),
-                (2..3, vec![(0, big)], (big + 400).next_multiple_of(256)),
-                (3..4, vec![(0, 2048)], 2048),
+            [
+                (MESH_PAGE_MIN, 1280),
+                (2 * MESH_PAGE_MIN, MESH_PAGE_MIN + 256),
+                (exact, exact),
             ]
         );
+        assert_eq!(open, Some(1));
+        // A new page is as big as what the frame still places, up to the
+        // page size.
+        let placed = place_meshes(
+            &mut pages,
+            &mut open,
+            &[(MESH_PAGE_BYTES / 2, 0), (MESH_PAGE_BYTES / 2, 0)],
+        );
+        assert_eq!(placed, [(3, 0), (3, MESH_PAGE_BYTES / 2)]);
+        assert_eq!(pages[3], (MESH_PAGE_BYTES, MESH_PAGE_BYTES));
     }
 
     #[test]
@@ -18682,6 +18827,77 @@ mod tests {
         not(feature = "gpu-tests"),
         ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
     )]
+    fn later_meshes_join_the_open_page_and_sparse_pages_free() {
+        if vulkano::VulkanLibrary::new().is_err() {
+            eprintln!("skipping: no Vulkan driver present");
+            return;
+        }
+        let mut scene = SlabScene::new(&[(0.0, MaterialAsset::default())]);
+        let cube = scene.assets.meshes.get(scene.assets.fallback_mesh).cloned();
+        let cube = cube.unwrap();
+        let render = |scene: &mut SlabScene, mesh| {
+            let mut renderable = scene.render_world.renderables[0];
+            renderable.entity = bevy_ecs::entity::Entity::from_raw_u32(
+                scene.render_world.renderables.len() as u32 + 100,
+            )
+            .unwrap();
+            renderable.mesh = mesh;
+            scene.render_world.renderables.push(renderable);
+            scene.render_world.renderables_revision += 1;
+            let before = scene.now();
+            scene
+                .render(before)
+                .then_signal_fence_and_flush()
+                .unwrap()
+                .wait(None)
+                .unwrap();
+        };
+        let page = |scene: &SlabScene, mesh: Handle<MeshAsset>| {
+            scene.renderer.prepared_meshes[&mesh.key()]
+                .vertices
+                .buffer()
+                .clone()
+        };
+        let first = scene.assets.meshes.insert(cube.clone());
+        render(&mut scene, first);
+        let second = scene.assets.meshes.insert(cube.clone());
+        render(&mut scene, second);
+        let old = page(&scene, first);
+        assert!(
+            Arc::ptr_eq(&old, &page(&scene, second)),
+            "a mesh from a later frame joins the open page"
+        );
+        // Too big for what is left of the first page: it opens a bigger
+        // one, and the two cubes, a sliver of the closed first page, move
+        // to it so the first page frees.
+        let big = scene.assets.meshes.insert(MeshAsset {
+            vertices: vec![cube.vertices[0]; (MESH_PAGE_MIN / 48) as usize],
+            indices: vec![0, 1, 2],
+        });
+        render(&mut scene, big);
+        let new = page(&scene, big);
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert!(Arc::ptr_eq(&new, &page(&scene, first)));
+        assert!(Arc::ptr_eq(&new, &page(&scene, second)));
+        let weak = Arc::downgrade(&old);
+        drop(old);
+        for _ in 0..FRAMES_IN_FLIGHT {
+            let before = scene.now();
+            scene
+                .render(before)
+                .then_signal_fence_and_flush()
+                .unwrap()
+                .wait(None)
+                .unwrap();
+        }
+        assert!(weak.upgrade().is_none(), "the sparse page frees");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
+    )]
     fn removed_mesh_assets_leave_the_gpu_cache() {
         if vulkano::VulkanLibrary::new().is_err() {
             eprintln!("skipping: no Vulkan driver present");
@@ -18706,7 +18922,8 @@ mod tests {
                 .buffer(),
         );
 
-        scene.render_world.renderables[0].mesh = scene.assets.fallback_mesh;
+        // Nothing new uploads into the page, so it holds only the mesh.
+        scene.render_world.renderables.clear();
         scene.render_world.renderables_revision += 1;
         scene.assets.meshes.remove(mesh).unwrap();
         // Later frames release the command buffers that bound the page.
@@ -22706,12 +22923,18 @@ mod tests {
             (scene.pixels(), scene.renderer.last_culling_path(), counters)
         };
         // With multi-draw the cubes draw in a few calls; without, one each.
+        // The scene pass counts alone: shadow cascades merge hundreds of
+        // draws into a few calls and would hide one call per scene draw.
         let merged = scene.renderer.multi_draw;
-        let calls = |counters: RenderCounters| {
+        let calls = |scene: &mut SlabScene, mode| {
+            scene.render_world.directional_lights[0].light.shadows = false;
+            let (_, _, counters) = frame(scene, mode);
+            scene.render_world.directional_lights[0].light.shadows = true;
+            // About 5 calls for 400 to 650 draws over the scene's passes.
             if merged {
                 assert!(
-                    counters.draw_calls * 4 < counters.draws,
-                    "{} calls for {} draws",
+                    counters.draw_calls * 20 < counters.draws,
+                    "{mode:?}: {} calls for {} draws",
                     counters.draw_calls,
                     counters.draws
                 );
@@ -22721,9 +22944,8 @@ mod tests {
         };
         let (all, path, _) = frame(&mut scene, CullingMode::Disabled);
         assert_eq!(path, CullingPath::Direct);
-        let (frustum, path, counters) = frame(&mut scene, CullingMode::Frustum);
+        let (frustum, path, _) = frame(&mut scene, CullingMode::Frustum);
         assert_eq!(path, CullingPath::Cpu);
-        calls(counters);
         // A frame where nothing changed packs and uploads no instances.
         let packed = |scene: &SlabScene| {
             let prepared = scene.renderer.prepared_instances.as_ref().unwrap();
@@ -22747,10 +22969,11 @@ mod tests {
             culled > 40,
             "the CPU path culls the off-view cubes: {culled}"
         );
-        let (occlusion, path, counters) =
+        calls(&mut scene, CullingMode::Frustum);
+        let (occlusion, path, _) =
             frame(&mut scene, CullingMode::FrustumAndOcclusion);
         assert_eq!(path, CullingPath::GpuOcclusion);
-        calls(counters);
+        calls(&mut scene, CullingMode::FrustumAndOcclusion);
         // Far-off filler pushes the scene to the GPU frustum path's size.
         for index in
             scene.render_world.renderables.len()..GPU_CULL_MIN_INSTANCES
@@ -22775,9 +22998,9 @@ mod tests {
                 },
             );
         }
-        let (gpu, path, counters) = frame(&mut scene, CullingMode::Frustum);
+        let (gpu, path, _) = frame(&mut scene, CullingMode::Frustum);
         assert_eq!(path, CullingPath::Gpu);
-        calls(counters);
+        calls(&mut scene, CullingMode::Frustum);
         let differing = |a: &[u8], b: &[u8]| {
             a.iter().zip(b).filter(|(a, b)| a != b).count()
         };
@@ -24765,11 +24988,9 @@ mod tests {
         let frame_one = Arc::new(
             scene.render(before).then_signal_fence_and_flush().unwrap(),
         );
-        let old_vertices = Arc::downgrade(
-            scene.renderer.prepared_meshes[&mesh.key()]
-                .vertices
-                .buffer(),
-        );
+        let old = &scene.renderer.prepared_meshes[&mesh.key()];
+        let old_vertices = Arc::downgrade(old.vertices.buffer());
+        let old_end = old.indices.offset() + old.indices.size();
 
         // Hot reload between frames: shrink the slab out of the center pixel.
         for vertex in &mut scene.assets.meshes.get_mut(mesh).unwrap().vertices {
@@ -24787,19 +25008,15 @@ mod tests {
             .unwrap();
         let [b, g, r, _] = scene.center_pixel();
         assert_eq!([b, g, r], [0, 0, 0], "frame 2 draws the reloaded mesh");
-        drop(frame_one);
-        // The renderer drops completed frame fences on its next frame.
-        let before = scene.now();
-        scene
-            .render(before)
-            .then_signal_fence_and_flush()
-            .unwrap()
-            .wait(None)
-            .unwrap();
-        assert!(
-            old_vertices.upgrade().is_none(),
-            "old buffers are freed once every referencing frame completed"
-        );
+        // The reloaded copy joins the open page past the bytes frame 1
+        // reads, so writing it never races frame 1. The page frees with
+        // its last mesh, as `removed_mesh_assets_leave_the_gpu_cache` checks.
+        let new = &scene.renderer.prepared_meshes[&mesh.key()];
+        assert!(std::ptr::eq(
+            Arc::as_ptr(new.vertices.buffer()),
+            old_vertices.as_ptr()
+        ));
+        assert!(new.vertices.offset() >= old_end);
     }
 
     #[test]

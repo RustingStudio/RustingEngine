@@ -451,14 +451,20 @@ With thousands of bodies, a few per-body costs decide the frame rate:
   (`rusting docs show guide/look-and-feel`).
 - Draw calls. `perf.render.draws` counts draw commands, one per mesh in
   view for the scene and for each shadow cascade; `perf.render.draw_calls`
-  counts the calls the CPU records, each a few microseconds. On a GPU with
-  multi-draw indirect (desktop GPUs and most others) meshes created or
-  edited in the same frame share a GPU page of up to 16 MiB, and one call
-  draws every mesh of a page with the same material textures, so
-  `draw_calls` can be a tenth of `draws`; elsewhere the two are equal. An
-  object that does not move or change is neither packed nor uploaded
-  again, so a world kept as one `spawn_mesh` object per chunk costs well
-  under a microsecond of CPU per object a frame.
+  counts the calls the CPU records, each a few microseconds. Meshes fill
+  shared GPU pages of up to 16 MiB in the order they are made or edited,
+  whatever the frame. On a GPU with multi-draw indirect (desktop GPUs and
+  most others) one call draws every mesh of a page with the same material
+  textures, so `draw_calls` can be a tenth of `draws`. Shadow cascades
+  always merge this way. The scene pass merges only when culling runs
+  (any `culling` mode but `Disabled`, and `Auto` only from 128 objects)
+  and never for blended materials; otherwise each of its draws is a call.
+  Removing or editing a mesh leaves a gap in its page; a page under a
+  quarter full moves its meshes to the current page and frees. An object
+  that does not move or change is not packed again, but a frame where any
+  object moves still copies every object's instance data to the GPU. A
+  world kept as one `spawn_mesh` object per chunk costs well under a
+  microsecond of CPU per object a frame.
 - `scene.state_hash(class)` reads every object in the class: about 5 ms
   for 40,000 bodies. Call it on checkpoint ticks (every 30 ticks, or where
   a scenario checks it), not in every `update`.

@@ -135,14 +135,16 @@ time: `scene.create_mesh(road.asset())` returns a handle, and
 `scene.spawn_mesh("Road", transform, handle, material)` creates an object
 that draws it. `scene.edit_mesh(handle, |mesh| ...)` changes the mesh in
 place, and every object that draws it shows the change on the next frame.
-Meshes made or edited in one frame share GPU memory and draw in few calls,
-so one object per chunk of a streamed world is fine: an object that does
-not move or change costs almost nothing per frame (see "Many bodies: what
-costs time" in `rusting docs show manual/concepts`).
 A vertex's `color` multiplies the material's base color;
 `rusting docs show api/MeshAsset` lists the fields. A `TriangleMesh` collider
 on the same entity collides with the exact surface (for fixed geometry); a
 `ConvexMesh` collider uses its convex hull (for bodies that move).
+
+Run-time meshes share GPU memory and draw in few calls, so one object per
+chunk of a streamed world is fine: an object that does not move or change
+is not packed again each frame. A removed or edited mesh leaves a gap that
+the engine reclaims once the gaps take most of the memory. See "Many
+bodies: what costs time" in `rusting docs show manual/concepts`.
 
 The solid operations split polygons by planes (the csg.js method). The
 result renders and collides, but its edges can meet in T-junctions, so a
