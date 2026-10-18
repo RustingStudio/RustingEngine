@@ -44,9 +44,10 @@ impl RateLimit {
     }
 
     /// Takes one message from `peer` on fixed tick `tick`, ticks being `dt`
-    /// apart (`scene.dt()`); `false` when it is over its rate. Unlike
-    /// [`RateLimit::allow`] it reads no clock, so a server that floods it
-    /// in a scenario refuses the same messages every run.
+    /// apart: pass `time.fixed_tick` and `time.fixed_delta` from
+    /// [`FrameTime`](crate::FrameTime). `false` when it is over its rate.
+    /// Unlike [`RateLimit::allow`] it reads no clock, so a server that
+    /// floods it in a scenario refuses the same messages every run.
     pub fn allow_at(&mut self, peer: PeerId, tick: u64, dt: Duration) -> bool {
         self.take(peer, 1.0, tick as f64 * dt.as_secs_f64())
     }

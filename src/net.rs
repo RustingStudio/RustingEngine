@@ -106,11 +106,16 @@ pub enum NetEvent {
 /// They act on what this end receives: each incoming event waits
 /// `latency` plus up to `jitter` before [`NetSession::poll`] returns it.
 /// Set them on both ends for a round trip of twice `latency`. Reliable
-/// messages stay reliable and in order per peer, as on TCP: a message
-/// `loss` picks waits one more round trip (at least 200 ms, Linux's
-/// shortest retransmit), and that peer's messages behind it wait with it.
-/// Unreliable messages ([`NetSession::send_unreliable`]) that `loss` picks
-/// are dropped, and the rest may pass each other.
+/// messages stay reliable and in order per connection, as on TCP: a
+/// message `loss` picks waits one more round trip (at least 200 ms,
+/// Linux's shortest retransmit), and the messages behind it on that
+/// connection wait with it. A direct host has one connection per client;
+/// a relay session has one for everyone. `Closed` comes after every
+/// reliable event held. Unreliable messages
+/// ([`NetSession::send_unreliable`]) that `loss` picks are dropped where
+/// they travel unreliably (direct UDP and loopback), and the rest may pass
+/// each other; where they fall back to the reliable route they are resent
+/// like reliable ones.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NetConditions {
     /// One-way delay added to every incoming event.
@@ -118,7 +123,7 @@ pub struct NetConditions {
     /// Extra random delay, up to this much.
     pub jitter: Duration,
     /// Share of messages lost, from 0 to 1: reliable ones are resent,
-    /// unreliable ones are gone.
+    /// unreliable ones sent over UDP or loopback are gone.
     pub loss: f32,
     /// Seed for jitter and loss, so a test repeats. Each peer's link draws
     /// from its own stream of it.
@@ -184,7 +189,8 @@ fn source(event: &NetEvent) -> PeerId {
 
 impl Lab {
     /// Holds `arrived` as the conditions say and returns what is due at
-    /// `now`, in arrival order.
+    /// `now`, in arrival order. `one_stream` when every peer's events share
+    /// one connection, as through a relay.
     // ponytail: delay starts when poll sees an event, not when it arrived,
     // so it runs up to one poll interval long; timestamp in read_frames
     // if tests need finer timing.
@@ -192,16 +198,18 @@ impl Lab {
         &mut self,
         arrived: Vec<NetEvent>,
         now: Instant,
+        one_stream: bool,
     ) -> Vec<NetEvent> {
+        let connection =
+            |event: &NetEvent| if one_stream { HOST } else { source(event) };
         for event in arrived {
-            let peer = source(&event);
-            let mut at = now + self.delay(peer);
-            // In order per peer, as on TCP: nothing passes an event held
-            // before it on the same connection. `held` is sorted, so the
-            // peer's last one is its latest.
-            if let Some((last, _)) =
-                self.held.iter().rev().find(|(_, e)| source(e) == peer)
-            {
+            let mut at = now + self.delay(source(&event));
+            // In order per connection, as on TCP: nothing passes an event
+            // held before it on the same one, and `Closed` ends them all.
+            // `held` is sorted, so the last match is the latest.
+            if let Some((last, _)) = self.held.iter().rev().find(|(_, e)| {
+                event == NetEvent::Closed || connection(e) == connection(&event)
+            }) {
                 at = at.max(*last);
             }
             let index = self.held.partition_point(|(due, _)| *due <= at);
@@ -255,6 +263,25 @@ impl Lab {
                 event
             })
             .collect()
+    }
+
+    /// Drops unreliable messages, in `loose` or held, from peers whose
+    /// `Disconnected` (or the host's `Closed`) is in `events`, so none
+    /// comes after its sender left.
+    fn drop_from_gone(
+        &mut self,
+        events: &[NetEvent],
+        loose: &mut Vec<NetEvent>,
+    ) {
+        let gone = |message: &NetEvent| {
+            events.iter().any(|event| match event {
+                NetEvent::Closed => true,
+                NetEvent::Disconnected(peer) => *peer == source(message),
+                _ => false,
+            })
+        };
+        loose.retain(|message| !gone(message));
+        self.loose.retain(|(_, message)| !gone(message));
     }
 
     /// The conditions on `peer`'s link.
@@ -878,10 +905,14 @@ impl NetSession {
         let now = PINNED_NOW.with(Cell::get).unwrap_or_else(Instant::now);
         let arrived = self.events.lock().unwrap().try_iter().collect();
         let mut lab = self.lab.lock().unwrap();
-        let mut events = lab.deliver(arrived, now);
+        let one_stream = matches!(self.route, Route::Relay(_));
+        let mut events = lab.deliver(arrived, now, one_stream);
+        // Read after the reliable events, so an unreliable message sent
+        // before its sender left is read in this poll or an earlier one.
+        let mut loose = Vec::new();
         if let Some(datagrams) = &self.datagrams {
             let arrived = datagrams.events.lock().unwrap().try_iter().collect();
-            events.extend(lab.deliver_loose(
+            loose.extend(lab.deliver_loose(
                 arrived,
                 now,
                 DATAGRAM_HEADER as u64,
@@ -890,8 +921,10 @@ impl NetSession {
         // Loopback counts frame headers both ways, as it always did.
         if let Some(datagrams) = &self.loopback_datagrams {
             let arrived = datagrams.lock().unwrap().try_iter().collect();
-            events.extend(lab.deliver_loose(arrived, now, FRAME_HEADER));
+            loose.extend(lab.deliver_loose(arrived, now, FRAME_HEADER));
         }
+        lab.drop_from_gone(&events, &mut loose);
+        events.extend(loose);
         events
     }
 
@@ -1870,10 +1903,10 @@ mod tests {
         };
         let start = Instant::now();
         let arrived = vec![message(1, "a"), message(1, "b")];
-        assert!(lab.deliver(arrived, start).is_empty());
-        assert!(lab.deliver(Vec::new(), start + ms(99)).is_empty());
+        assert!(lab.deliver(arrived, start, false).is_empty());
+        assert!(lab.deliver(Vec::new(), start + ms(99), false).is_empty());
         assert_eq!(
-            lab.deliver(Vec::new(), start + ms(150)),
+            lab.deliver(Vec::new(), start + ms(150), false),
             [message(1, "a"), message(1, "b")]
         );
         assert_eq!(lab.stats.messages_received, 2);
@@ -1884,9 +1917,9 @@ mod tests {
         lab.conditions.loss = 1.0;
         let later = start + ms(1000);
         let arrived = (0..20).map(|i| message(1, &i.to_string())).collect();
-        assert!(lab.deliver(arrived, later).is_empty());
-        assert!(lab.deliver(Vec::new(), later + ms(299)).is_empty());
-        let due = lab.deliver(Vec::new(), later + ms(350));
+        assert!(lab.deliver(arrived, later, false).is_empty());
+        assert!(lab.deliver(Vec::new(), later + ms(299), false).is_empty());
+        let due = lab.deliver(Vec::new(), later + ms(350), false);
         let expected: Vec<_> =
             (0..20).map(|i| message(1, &i.to_string())).collect();
         assert_eq!(due, expected);
@@ -1902,6 +1935,61 @@ mod tests {
         assert_eq!(delays(3, 1), delays(3, 1));
         assert_ne!(delays(3, 1), delays(4, 1));
         assert_ne!(delays(3, 1), delays(3, 2));
+    }
+
+    #[test]
+    fn a_lost_message_holds_back_its_connection_and_closed() {
+        let ms = Duration::from_millis;
+        // Peer 1's link loses everything, so its message waits a resend.
+        let run = |one_stream| {
+            let mut lab = Lab::default();
+            lab.links.insert(
+                1,
+                NetConditions {
+                    latency: ms(50),
+                    loss: 1.0,
+                    ..NetConditions::default()
+                },
+            );
+            let start = Instant::now();
+            let arrived =
+                vec![message(1, "lost"), message(2, "later"), NetEvent::Closed];
+            let now = lab.deliver(arrived, start, one_stream);
+            (now, lab.deliver(Vec::new(), start + ms(300), one_stream))
+        };
+        // One connection per peer: peer 2 passes it, `Closed` does not.
+        assert_eq!(
+            run(false),
+            (
+                vec![message(2, "later")],
+                vec![message(1, "lost"), NetEvent::Closed]
+            )
+        );
+        // One relay connection for everyone: nothing passes it.
+        assert_eq!(
+            run(true),
+            (
+                vec![],
+                vec![message(1, "lost"), message(2, "later"), NetEvent::Closed]
+            )
+        );
+    }
+
+    #[test]
+    fn no_unreliable_message_comes_after_its_sender_left() {
+        let (host, mut clients) = NetSession::loopback(2);
+        host.poll();
+        clients[0].send_unreliable(HOST, b"last").unwrap();
+        clients[1].send_unreliable(HOST, b"still here").unwrap();
+        drop(clients.remove(0));
+        assert_eq!(
+            host.poll(),
+            [NetEvent::Disconnected(1), message(2, "still here")]
+        );
+
+        host.send_unreliable(2, b"bye").unwrap();
+        drop(host);
+        assert_eq!(clients[0].poll(), [NetEvent::Closed]);
     }
 
     #[test]

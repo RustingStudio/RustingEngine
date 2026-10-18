@@ -11,8 +11,8 @@ to the host, and the host forwards what other clients need (a star).
   (`serde_json::to_vec`) or bincode in it.
 - `poll()` never blocks. Call it once per frame or tick.
 - `rusting docs show api/net` lists every type and function with its
-  signature; `api/net::predict`, `api/net::input` and
-  `api/net::interpolate` list the helpers below, and `api/<name>` (such as
+  signature; `api/net::predict`, `api/net::input`, `api/net::interpolate`
+  and `api/net::limit` list the helpers below, and `api/<name>` (such as
   `api/NetSession` or `api/Smoothing::correct`) shows one.
 
 ## Host and join by address
@@ -299,8 +299,8 @@ for event in session.poll() {
 ```
 
   `allow` reads the wall clock, so its answers change from run to run.
-  A host on the fixed tick should call `limit.allow_at(from, tick,
-  scene.dt())` instead: it times the buckets by the tick number, so a
+  A host on the fixed tick should call `limit.allow_at(from,
+  time.fixed_tick, time.fixed_delta)` instead: it times the buckets by the tick number, so a
   scenario that floods the host refuses the same messages every run.
   Use one of the two per limiter.
 
@@ -668,7 +668,7 @@ position = prediction.reconcile(acked_tick, host_position, steer);
   drawing offset:
 
   ```rust
-  // Between sending this tick's input and pushing it into `prediction`:
+  // After pushing and sending this tick's input:
   position = prediction.rebase(tick - 1, spawn_point, steer);
   smoothing.teleport();
   // On each host reply after that:
@@ -730,11 +730,16 @@ session.simulate(NetConditions {
 - It delays what `poll` returns on this end. Set it on the host and on a
   client for a 150 ms round trip.
 - Reliable messages stay reliable and in order. A lost one is resent
-  after one more round trip (at least 200 ms), and the messages from the
-  same peer behind it wait too, as on real TCP.
-- Unreliable messages (`send_unreliable`) that the loss picks are gone,
-  in a loopback session too, so a game can test its input redundancy and
-  newest-state filters.
+  after one more round trip (at least 200 ms), and the messages behind it
+  on the same connection wait too, as on real TCP: a direct host has one
+  connection per client, a relay session one for everyone. `Closed` comes
+  after every reliable event held.
+- Unreliable messages (`send_unreliable`) that the loss picks are gone
+  where they travel unreliably, over direct UDP and in a loopback session,
+  so a game can test its input redundancy and newest-state filters. Where
+  they fall back to the reliable route (through a relay, or before a
+  client's first datagram reached the host) they are resent like reliable
+  ones.
 - The same seed gives the same delays and losses; each peer's link draws
   from its own stream. `NetConditions::default()` turns it off.
 - `simulate_link(peer, conditions)` sets what this end receives from one
@@ -778,7 +783,10 @@ positions. They arrive as the same `NetEvent::Message`.
   host whose UDP port was already taken. A loopback session gives them a
   channel of their own, as UDP beside TCP: they arrive after that poll's
   reliable events.
-- `simulate` drops them at the loss rate instead of resending them.
+- `simulate` drops them at the loss rate instead of resending them,
+  except where they go reliably.
+- One sent just before its sender left never comes after that sender's
+  `Disconnected` (or the host's `Closed`): `poll` drops it.
 
 ## Tests without sockets
 
