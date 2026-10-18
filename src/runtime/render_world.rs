@@ -2132,6 +2132,13 @@ mod tests {
         app.update(Duration::ZERO).unwrap();
         let render_world = app.world().resource::<RenderWorld>();
         assert_eq!(render_world.report.added, 2);
+        // A frame where nothing changed keeps the revision, so the renderer
+        // reuses its packed instances and static objects cost nothing.
+        let revision = render_world.renderables_revision;
+        app.update(Duration::ZERO).unwrap();
+        let render_world = app.world().resource::<RenderWorld>();
+        assert_eq!(render_world.renderables_revision, revision);
+        assert_eq!(render_world.report.changed, 0);
 
         app.world_mut()
             .get_mut::<Transform>(second)

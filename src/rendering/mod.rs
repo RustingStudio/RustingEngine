@@ -330,10 +330,12 @@ fn headless_with(
 fn optional_device_features(
     physical_device: &vulkano::device::physical::PhysicalDevice,
 ) -> vulkano::device::DeviceFeatures {
+    let supported = physical_device.supported_features();
     vulkano::device::DeviceFeatures {
-        sampler_anisotropy: physical_device
-            .supported_features()
-            .sampler_anisotropy,
+        sampler_anisotropy: supported.sampler_anisotropy,
+        // Together they let one indirect call draw many meshes.
+        multi_draw_indirect: supported.multi_draw_indirect,
+        draw_indirect_first_instance: supported.draw_indirect_first_instance,
         ..vulkano::device::DeviceFeatures::empty()
     }
 }

@@ -135,14 +135,22 @@ time: `scene.create_mesh(road.asset())` returns a handle, and
 `scene.spawn_mesh("Road", transform, handle, material)` creates an object
 that draws it. `scene.edit_mesh(handle, |mesh| ...)` changes the mesh in
 place, and every object that draws it shows the change on the next frame.
-`scene.remove_mesh(handle)` frees it once its objects are despawned; an
-object still drawing a removed mesh shows the fallback cube. It frees only
+`scene.remove_mesh(handle)` frees it once its objects are despawned, and
+the GPU memory page it shared with other meshes is reclaimed once that page
+is mostly empty; an object still drawing a removed mesh shows the fallback
+cube. It frees only
 meshes game code made, and returns false for a built-in primitive or a mesh
 loaded from a file.
 A vertex's `color` multiplies the material's base color;
 `rusting docs show api/MeshAsset` lists the fields. A `TriangleMesh` collider
 on the same entity collides with the exact surface (for fixed geometry); a
 `ConvexMesh` collider uses its convex hull (for bodies that move).
+
+Run-time meshes share GPU memory and draw in few calls, so one object per
+chunk of a streamed world is fine: an object that does not move or change
+is not packed again each frame. A removed or edited mesh leaves a gap that
+the engine reclaims once the gaps take most of the memory. See "Many
+bodies: what costs time" in `rusting docs show manual/concepts`.
 
 The solid operations split polygons by planes (the csg.js method). The
 result renders and collides, but its edges can meet in T-junctions, so a

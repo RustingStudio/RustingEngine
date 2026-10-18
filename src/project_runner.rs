@@ -833,12 +833,13 @@ impl GameScene<'_> {
     }
 
     /// Frees a mesh from [`Self::create_mesh`], such as an emptied terrain
-    /// chunk's; the renderer drops its GPU copy on the next frame. Despawn
-    /// the objects that draw it first, or point them at another mesh: one
-    /// still drawing a removed mesh shows the fallback cube. Returns false,
-    /// removing nothing, when the handle is unknown or already removed, or
-    /// names a built-in primitive or a mesh loaded from a file, which other
-    /// objects share.
+    /// chunk's; the renderer drops its GPU copy on the next frame and
+    /// reclaims the memory page that copy shared with other meshes once the
+    /// page is mostly empty. Despawn the objects that draw it first, or
+    /// point them at another mesh: one still drawing a removed mesh shows
+    /// the fallback cube. Returns false, removing nothing, when the handle
+    /// is unknown or already removed, or names a built-in primitive or a
+    /// mesh loaded from a file, which other objects share.
     pub fn remove_mesh(
         &mut self,
         handle: crate::assets::Handle<crate::assets::MeshAsset>,

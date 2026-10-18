@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use super::post_effects::{
@@ -260,6 +260,10 @@ pub struct RenderCounters {
     /// Draw commands recorded, including indirect draws the GPU cull pass
     /// may set to zero instances.
     pub draws: u32,
+    /// Draw calls recorded. On a device with multi-draw indirect one call
+    /// draws a run of `draws` that share a mesh page, pipeline and
+    /// textures, so this can be far below `draws`.
+    pub draw_calls: u32,
     /// Compute dispatches recorded.
     pub dispatches: u32,
     /// Mesh triangles drawn in the shadow and scene passes. Indirect draws
@@ -1170,6 +1174,106 @@ struct PreparedMesh {
     bounds: Option<RenderBounds>,
 }
 
+impl PreparedMesh {
+    /// Vertex and index views of the page the mesh lives in. The open page
+    /// (`open`: its buffer and filled bytes) binds only its filled part, so
+    /// a later frame can write new meshes past it while this one is still
+    /// in flight.
+    fn page(
+        &self,
+        open: Option<&(Weak<Buffer>, DeviceSize)>,
+    ) -> (Subbuffer<[SceneVertex]>, Subbuffer<[u32]>) {
+        let buffer = self.vertices.buffer();
+        let mut page = Subbuffer::new(buffer.clone());
+        if let Some((_, filled)) = open.filter(|(open, _)| {
+            std::ptr::eq(open.as_ptr(), Arc::as_ptr(buffer))
+        }) {
+            page = page.slice(..*filled);
+        }
+        (page.clone().reinterpret(), page.reinterpret())
+    }
+
+    /// Indirect command drawing the mesh out of its bound page.
+    fn command(
+        &self,
+        instance_count: u32,
+        first_instance: u32,
+    ) -> DrawIndexedIndirectCommand {
+        DrawIndexedIndirectCommand {
+            index_count: self.indices.len() as u32,
+            instance_count,
+            first_index: (self.indices.offset() / size_of::<u32>() as u64)
+                as u32,
+            vertex_offset: (self.vertices.offset()
+                / size_of::<SceneVertex>() as u64)
+                as u32,
+            first_instance,
+        }
+    }
+}
+
+/// Byte alignment of a mesh in its page: what storage views of a skinned
+/// copy need on any device, a whole number of vertices, and the largest
+/// non-coherent atom, so writing a mesh never touches a neighbour's bytes.
+const MESH_PAGE_ALIGN: DeviceSize = 256;
+
+/// Size of the first shared mesh page; each later one doubles, up to
+/// [`MESH_PAGE_BYTES`].
+const MESH_PAGE_MIN: DeviceSize = 1 << 20;
+
+/// Largest shared mesh page; a bigger mesh gets a page of its own.
+const MESH_PAGE_BYTES: DeviceSize = 16 << 20;
+
+/// Places meshes of vertex and index bytes `sizes` in `pages` (size and
+/// filled bytes of each) and returns each mesh's page and byte offset,
+/// a multiple of [`MESH_PAGE_ALIGN`]; indices follow the vertices. Meshes
+/// fill the open page, `open`, in order. One that does not fit opens a new
+/// page twice the size of the last, or as big as what is left to place,
+/// from [`MESH_PAGE_MIN`] to [`MESH_PAGE_BYTES`]; a mesh bigger than that
+/// gets a page of its own.
+fn place_meshes(
+    pages: &mut Vec<(DeviceSize, DeviceSize)>,
+    open: &mut Option<usize>,
+    sizes: &[(DeviceSize, DeviceSize)],
+) -> Vec<(usize, DeviceSize)> {
+    let aligned = |&(vertex, index): &(DeviceSize, DeviceSize)| {
+        (vertex + index).next_multiple_of(MESH_PAGE_ALIGN)
+    };
+    let mut left: DeviceSize = sizes
+        .iter()
+        .map(aligned)
+        .filter(|&bytes| bytes <= MESH_PAGE_BYTES)
+        .sum();
+    sizes
+        .iter()
+        .map(|size| {
+            let bytes = aligned(size);
+            let page = match *open {
+                _ if bytes > MESH_PAGE_BYTES => {
+                    pages.push((bytes, 0));
+                    pages.len() - 1
+                }
+                Some(page) if pages[page].1 + bytes <= pages[page].0 => page,
+                last => {
+                    let last = last.map_or(0, |page| pages[page].0);
+                    let size = (2 * last)
+                        .max(left)
+                        .clamp(MESH_PAGE_MIN, MESH_PAGE_BYTES);
+                    pages.push((size, 0));
+                    *open = Some(pages.len() - 1);
+                    pages.len() - 1
+                }
+            };
+            if bytes <= MESH_PAGE_BYTES {
+                left -= bytes;
+            }
+            let offset = pages[page].1;
+            pages[page].1 += bytes;
+            (page, offset)
+        })
+        .collect()
+}
+
 /// Consecutive instances that share one mesh and material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PreparedRenderBatch {
@@ -2049,6 +2153,9 @@ pub struct SceneRenderer {
     /// [`transient_upload_budget`].
     instance_budget: DeviceSize,
     prepared_meshes: HashMap<u64, PreparedMesh>,
+    /// The mesh page new meshes fill and its filled bytes. Held weakly, so
+    /// it frees with its last mesh like any other page.
+    open_page: Option<(Weak<Buffer>, DeviceSize)>,
     prepared_meshes_revision: (u64, u64),
     /// `lod_signature` `visible_meshes` was collected with.
     prepared_meshes_lods: Vec<(u64, u64)>,
@@ -2172,6 +2279,10 @@ pub struct SceneRenderer {
     frame_contexts: [FrameContext; FRAMES_IN_FLIGHT],
     frame_index: usize,
     capabilities: RendererCapabilities,
+    /// The device draws many meshes per indirect call with their own first
+    /// instance, so opaque and shadow batches from one mesh page bind once.
+    /// Tests turn it off to check the one-draw-per-mesh path.
+    multi_draw: bool,
 }
 
 impl SceneRenderer {
@@ -2443,6 +2554,11 @@ impl SceneRenderer {
             &pipeline.layout().set_layouts()[1],
             std::array::from_fn(|_| white_texture.clone()),
         )?;
+        let multi_draw = {
+            let features = queue.device().enabled_features();
+            features.multi_draw_indirect
+                && features.draw_indirect_first_instance
+        };
         Ok(Self {
             instance_allocator,
             instance_budget,
@@ -2522,6 +2638,7 @@ impl SceneRenderer {
             depth_prepass_framebuffer,
             depth_extent: initial_extent,
             prepared_meshes: HashMap::new(),
+            open_page: None,
             prepared_meshes_revision: (0, 0),
             prepared_meshes_lods: Vec::new(),
             visible_meshes: Vec::new(),
@@ -2571,6 +2688,7 @@ impl SceneRenderer {
             capacity: RenderCapacityDiagnostics::default(),
             frame_contexts,
             frame_index: 0,
+            multi_draw,
             capabilities,
         })
     }
@@ -2986,6 +3104,7 @@ impl SceneRenderer {
             self.shared_instances = feed.renderer.shared_instances.clone();
             let counters = feed.renderer.render_counters();
             self.screen_counters.draws += counters.draws;
+            self.screen_counters.draw_calls += counters.draw_calls;
             self.screen_counters.triangles += counters.triangles;
             self.screen_counters.upload_bytes += counters.upload_bytes;
         }
@@ -3496,6 +3615,7 @@ impl SceneRenderer {
                     &self.instance_allocator,
                     render_instances,
                     &self.prepared_meshes,
+                    self.multi_draw,
                 )?;
                 self.counters
                     .upload(Upload::Instances, draw_commands.size());
@@ -4881,6 +5001,13 @@ impl SceneRenderer {
                 .get(material)
                 .is_some_and(|m| m.double_sided)
         };
+        let max_draws = u64::from(
+            self.queue
+                .device()
+                .physical_device()
+                .properties()
+                .max_draw_indirect_count,
+        );
         // The shadow map is cleared even without a shadowed light, so the
         // main pass always samples initialized depth.
         passes.begin(&mut commands, FramePass::Shadow)?;
@@ -4957,7 +5084,16 @@ impl SceneRenderer {
                     .collect(),
                 )
                 .map_err(|error| SceneRenderError(error.to_string()))?;
+            // With multi-draw, a cascade's casters draw one call per page
+            // and pipeline.
+            let mut merged: Vec<(
+                &Arc<GraphicsPipeline>,
+                &PreparedMesh,
+                DrawIndexedIndirectCommand,
+            )> = Vec::new();
             for batch in &render_instances.batches {
+                let pipeline = &self.shadow_pipeline
+                    [usize::from(double_sided(batch.material))];
                 let (runs, level) = shadow_runs(
                     batch.first_instance,
                     batch.instance_count,
@@ -5001,13 +5137,25 @@ impl SceneRenderer {
                 if runs.is_empty() {
                     continue;
                 }
-                let wanted = &self.shadow_pipeline
-                    [usize::from(double_sided(batch.material))];
-                if !Arc::ptr_eq(wanted, bound_shadow) {
+                if self.multi_draw {
+                    for (first, count) in runs {
+                        count_merged(
+                            &recorded,
+                            mesh.indices.len() / 3 * u64::from(count),
+                        );
+                        merged.push((
+                            pipeline,
+                            mesh,
+                            mesh.command(count, first),
+                        ));
+                    }
+                    continue;
+                }
+                if !Arc::ptr_eq(pipeline, bound_shadow) {
                     commands
-                        .bind_pipeline_graphics(wanted.clone())
+                        .bind_pipeline_graphics(pipeline.clone())
                         .map_err(|error| SceneRenderError(error.to_string()))?;
-                    bound_shadow = wanted;
+                    bound_shadow = pipeline;
                 }
                 commands
                     .bind_vertex_buffers(0, mesh.vertices.clone())
@@ -5036,11 +5184,100 @@ impl SceneRenderer {
                     }
                 }
             }
+            if merged.is_empty() {
+                continue;
+            }
+            // Depth-only casters draw in any order, so each pipeline's
+            // casters on one page draw in one call.
+            merged.sort_by_key(|(pipeline, mesh, _)| {
+                (Arc::as_ptr(pipeline), Arc::as_ptr(mesh.vertices.buffer()))
+            });
+            let draw_commands = self
+                .instance_allocator
+                .allocate_slice::<DrawIndexedIndirectCommand>(
+                    merged.len() as DeviceSize
+                )
+                .map_err(|error| SceneRenderError(error.to_string()))?;
+            {
+                let mut write = draw_commands
+                    .write()
+                    .map_err(|error| SceneRenderError(error.to_string()))?;
+                for (slot, (.., command)) in write.iter_mut().zip(&merged) {
+                    *slot = *command;
+                }
+            }
+            let mut start = 0;
+            for end in 1..=merged.len() {
+                let (pipeline, mesh, _) = merged[start];
+                if end < merged.len()
+                    && Arc::ptr_eq(merged[end].0, pipeline)
+                    && Arc::ptr_eq(
+                        merged[end].1.vertices.buffer(),
+                        mesh.vertices.buffer(),
+                    )
+                {
+                    continue;
+                }
+                if !Arc::ptr_eq(pipeline, bound_shadow) {
+                    commands
+                        .bind_pipeline_graphics(pipeline.clone())
+                        .map_err(|error| SceneRenderError(error.to_string()))?;
+                    bound_shadow = pipeline;
+                }
+                let (vertices, indices) = mesh.page(self.open_page.as_ref());
+                commands
+                    .bind_vertex_buffers(0, vertices)
+                    .map_err(|error| SceneRenderError(error.to_string()))?
+                    .bind_index_buffer(indices)
+                    .map_err(|error| SceneRenderError(error.to_string()))?;
+                draw_indirect_runs(
+                    &mut commands,
+                    &draw_commands,
+                    start as u64..end as u64,
+                    max_draws,
+                    &recorded,
+                )?;
+                start = end;
+            }
         }
         commands
             .end_render_pass(Default::default())
             .map_err(|error| SceneRenderError(error.to_string()))?;
         passes.end(&mut commands)?;
+        // The CPU paths' draw commands, as the cull pass writes them on the
+        // GPU paths, so merged draws read both alike.
+        let cpu_draw_commands = match visibility {
+            Some(visibility) if self.multi_draw => {
+                let draws = render_instances
+                    .draw_meshes
+                    .iter()
+                    .zip(&visibility.batches)
+                    .map(|(mesh_key, &(first, count))| {
+                        self.prepared_meshes
+                            .get(mesh_key)
+                            .map_or_else(Default::default, |mesh| {
+                                mesh.command(count, first)
+                            })
+                    })
+                    .collect::<Vec<_>>();
+                let buffer = self
+                    .instance_allocator
+                    .allocate_slice::<DrawIndexedIndirectCommand>(
+                        draws.len().max(1) as DeviceSize,
+                    )
+                    .map_err(|error| SceneRenderError(error.to_string()))?;
+                {
+                    let mut write = buffer
+                        .write()
+                        .map_err(|error| SceneRenderError(error.to_string()))?;
+                    write[0] = DrawIndexedIndirectCommand::default();
+                    write[..draws.len()].copy_from_slice(&draws);
+                }
+                self.counters.upload(Upload::Instances, buffer.size());
+                Some(buffer)
+            }
+            _ => None,
+        };
         let surface = surface_pipelines(
             &mut self.surface_pipelines,
             &self.queue,
@@ -5138,10 +5375,55 @@ impl SceneRenderer {
             };
             let mut bound_pipeline = pipeline.clone();
             let instance_total = render_instances.cull_source.len() as u32;
+            // Merged draws bind a whole page and the whole list, and each
+            // command finds its mesh and instances there. A run of commands
+            // sharing page, pipeline, textures and part draws in one call.
+            // Skipped draws inside a run have no instances or indices.
+            let merged = match (cull, &cpu_draw_commands) {
+                (Some((list, draw_commands, _)), _) if self.multi_draw => {
+                    Some((list.clone(), draw_commands.clone()))
+                }
+                (None, Some(draw_commands)) => Some((
+                    visibility.unwrap().list.clone(),
+                    draw_commands.clone(),
+                )),
+                _ => None,
+            };
+            let mut bound_page: Option<Arc<Buffer>> = None;
+            let mut bound_part = None;
+            // Batches of one material group draw with any one member's
+            // texture set, so a run spans materials that differ only in
+            // per-instance values such as color.
+            let mut bound_group = None;
+            let mut run: Option<std::ops::Range<u64>> = None;
+            let flush = |commands: &mut AutoCommandBufferBuilder<
+                PrimaryAutoCommandBuffer,
+            >,
+                         run: &mut Option<std::ops::Range<u64>>|
+             -> Result<(), SceneRenderError> {
+                match (run.take(), &merged) {
+                    (Some(run), Some((_, draw_commands))) => {
+                        draw_indirect_runs(
+                            commands,
+                            draw_commands,
+                            run,
+                            max_draws,
+                            &recorded,
+                        )
+                    }
+                    _ => Ok(()),
+                }
+            };
             for (group, batch) in render_instances.batches.iter().enumerate() {
                 if only.is_some_and(|only| !only.contains(&group)) {
+                    flush(commands, &mut run)?;
                     continue;
                 }
+                let group = batch_group(
+                    assets,
+                    &render_instances.screens,
+                    batch.material,
+                );
                 for draw in batch.first_draw..batch.first_draw + batch.levels {
                     let level = draw - batch.first_draw;
                     // The GPU list reserves each batch's full range per level; the
@@ -5170,9 +5452,21 @@ impl SceneRenderer {
                     else {
                         continue;
                     };
-                    passes.part(commands, Some(part_of(batch.material)))?;
+                    let part = part_of(batch.material);
                     let wanted =
                         surface_pipeline(batch.material, pass, pipeline);
+                    let same_page = bound_page.as_ref().is_some_and(|page| {
+                        Arc::ptr_eq(page, mesh.vertices.buffer())
+                    });
+                    if !same_page
+                        || bound_part != Some(part)
+                        || !Arc::ptr_eq(&wanted, &bound_pipeline)
+                        || bound_group != Some(group)
+                    {
+                        flush(commands, &mut run)?;
+                    }
+                    passes.part(commands, Some(part))?;
+                    bound_part = Some(part);
                     if !Arc::ptr_eq(&wanted, &bound_pipeline) {
                         commands
                             .bind_pipeline_graphics(wanted.clone())
@@ -5181,11 +5475,8 @@ impl SceneRenderer {
                             })?;
                         bound_pipeline = wanted;
                     }
-                    let set = texture_set(batch.material);
-                    if !bound_texture
-                        .as_ref()
-                        .is_some_and(|bound| Arc::ptr_eq(bound, &set))
-                    {
+                    if bound_group != Some(group) {
+                        let set = texture_set(batch.material);
                         commands
                             .bind_descriptor_sets(
                                 PipelineBindPoint::Graphics,
@@ -5197,18 +5488,47 @@ impl SceneRenderer {
                                 SceneRenderError(error.to_string())
                             })?;
                         bound_texture = Some(set);
+                        bound_group = Some(group);
                     }
-                    draw_instances(
-                        commands,
-                        mesh,
-                        list,
-                        first,
-                        count,
-                        indirect(cull, draw as usize),
-                        &recorded,
-                    )?;
+                    let Some((list, _)) = &merged else {
+                        draw_instances(
+                            commands,
+                            mesh,
+                            list,
+                            first,
+                            count,
+                            indirect(cull, draw as usize),
+                            &recorded,
+                        )?;
+                        continue;
+                    };
+                    if !same_page {
+                        let (vertices, indices) =
+                            mesh.page(self.open_page.as_ref());
+                        commands
+                            .bind_vertex_buffers(0, (vertices, list.clone()))
+                            .map_err(|error| {
+                                SceneRenderError(error.to_string())
+                            })?
+                            .bind_index_buffer(indices)
+                            .map_err(|error| {
+                                SceneRenderError(error.to_string())
+                            })?;
+                        bound_page = Some(mesh.vertices.buffer().clone());
+                    }
+                    let draw = u64::from(draw);
+                    run = Some(
+                        run.map_or(draw..draw + 1, |run| run.start..draw + 1),
+                    );
+                    // Indirect draws add their triangles once read back.
+                    let triangles = match cull {
+                        Some(_) => 0,
+                        None => mesh.indices.len() / 3 * u64::from(count),
+                    };
+                    count_merged(&recorded, triangles);
                 }
             }
+            flush(commands, &mut run)?;
             Ok(bound_texture)
         };
         if let Some(params) = occlusion_params {
@@ -7286,12 +7606,24 @@ impl SceneRenderer {
             self.prepared_meshes_revision = revision;
             self.prepared_meshes_lods = lods;
         }
+        // Meshes removed from the server free their GPU copies. In-flight
+        // command buffers keep their own references until they complete.
+        let visible = &self.visible_meshes;
+        let cached = self.prepared_meshes.len();
+        self.prepared_meshes.retain(|_, prepared| {
+            assets.meshes.contains(prepared.handle)
+                || visible.contains(&prepared.handle)
+        });
+        let removed = self.prepared_meshes.len() < cached;
+        let skinned = |mesh: Handle<MeshAsset>| {
+            render_world.skin_jobs.iter().any(|job| job.mesh == mesh)
+        };
+        let mut stale = Vec::new();
         for mesh_handle in self.visible_meshes.iter().copied() {
-            let key = mesh_handle.key();
             let revision = assets.meshes.revision(mesh_handle).unwrap_or(0);
             if self
                 .prepared_meshes
-                .get(&key)
+                .get(&mesh_handle.key())
                 .is_some_and(|mesh| mesh.source_revision == revision)
             {
                 continue;
@@ -7303,48 +7635,151 @@ impl SceneRenderer {
                 .ok_or_else(|| {
                     SceneRenderError("fallback mesh is missing".into())
                 })?;
-            let mut prepared =
-                self.prepare_mesh(mesh_handle, mesh, revision)?;
-            // A GPU-skinned copy moves without changing its revision, so
-            // its cooked bounds would cull it wrongly.
-            // ponytail: never culled; bound by the joints if that costs.
-            if render_world
-                .skin_jobs
-                .iter()
-                .any(|job| job.mesh == mesh_handle)
-            {
-                prepared.bounds = None;
+            stale.push((mesh_handle, mesh, revision, skinned(mesh_handle)));
+        }
+        self.upload_meshes(&stale, assets)?;
+        if !stale.is_empty() || removed {
+            // Edited and removed meshes leave gaps in their pages. Once a
+            // page other than the open one is under a quarter live, its
+            // meshes move to the open page and the page frees.
+            let mut live = HashMap::<*const Buffer, DeviceSize>::new();
+            for mesh in self.prepared_meshes.values() {
+                *live
+                    .entry(Arc::as_ptr(mesh.vertices.buffer()))
+                    .or_default() += mesh.vertices.size() + mesh.indices.size();
             }
-            let name = asset_name(
-                "Mesh",
-                mesh_handle.key(),
-                assets.meshes.path(mesh_handle),
-            );
-            name_object(
-                &**prepared.vertices.buffer(),
-                &format!("{name} vertices"),
-            );
-            name_object(
-                &**prepared.indices.buffer(),
-                &format!("{name} indices"),
-            );
-            self.counters.upload(
-                Upload::Assets,
-                prepared.vertices.size() + prepared.indices.size(),
-            );
-            self.prepared_meshes.insert(key, prepared);
+            let open = self.open_page.as_ref().map(|(page, _)| page.as_ptr());
+            let mut moved = self
+                .prepared_meshes
+                .values()
+                .filter(|mesh| {
+                    let page = mesh.vertices.buffer();
+                    Some(Arc::as_ptr(page)) != open
+                        && live[&Arc::as_ptr(page)] * 4 < page.size()
+                        && !skinned(mesh.handle)
+                })
+                .filter_map(|mesh| {
+                    let revision =
+                        assets.meshes.revision(mesh.handle).unwrap_or(0);
+                    Some((
+                        mesh.handle,
+                        assets.meshes.get(mesh.handle)?,
+                        revision,
+                        false,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            moved.sort_unstable_by_key(|(mesh, ..)| mesh.key());
+            self.upload_meshes(&moved, assets)?;
         }
         self.capacity.missing_meshes = self
             .visible_meshes
             .iter()
             .filter(|mesh| !assets.meshes.contains(**mesh))
             .count();
-        // Meshes removed from the server free their GPU buffers. In-flight
-        // command buffers keep their own references until they complete.
-        let visible = &self.visible_meshes;
-        self.prepared_meshes.retain(|_, prepared| {
-            assets.meshes.contains(prepared.handle)
-                || visible.contains(&prepared.handle)
+        Ok(())
+    }
+
+    /// Uploads `meshes` (handle, data, revision and whether GPU skinning
+    /// rewrites it) into the open mesh page and new pages, as
+    /// [`place_meshes`] lays them out. A skinned mesh gets a page of its
+    /// own, since GPU skinning rewrites its copy every frame.
+    fn upload_meshes(
+        &mut self,
+        meshes: &[(Handle<MeshAsset>, &MeshAsset, u64, bool)],
+        assets: &AssetServer,
+    ) -> Result<(), SceneRenderError> {
+        if meshes.is_empty() {
+            return Ok(());
+        }
+        let error = |error: &dyn Display| SceneRenderError(error.to_string());
+        let mut buffers = Vec::new();
+        let mut pages = Vec::new();
+        let mut open = None;
+        if let Some((page, filled)) = &self.open_page {
+            if let Some(page) = page.upgrade() {
+                pages.push((page.size(), *filled));
+                buffers.push(Subbuffer::new(page));
+                open = Some(0);
+            }
+        }
+        let bytes = |mesh: &MeshAsset| {
+            (
+                (mesh.vertices.len() * size_of::<SceneVertex>()) as DeviceSize,
+                (mesh.indices.len() * size_of::<u32>()) as DeviceSize,
+            )
+        };
+        let (skinned, fixed): (Vec<&(_, &MeshAsset, _, _)>, Vec<_>) =
+            meshes.iter().partition(|(.., skinned)| *skinned);
+        let mut placed = place_meshes(
+            &mut pages,
+            &mut open,
+            &fixed
+                .iter()
+                .map(|(_, mesh, ..)| bytes(mesh))
+                .collect::<Vec<_>>(),
+        );
+        for (_, mesh, ..) in &skinned {
+            let (vertex, index) = bytes(mesh);
+            let size = (vertex + index).next_multiple_of(MESH_PAGE_ALIGN);
+            pages.push((size, size));
+            placed.push((pages.len() - 1, 0));
+        }
+        let meshes = [fixed, skinned].concat();
+        for (page, &(size, _)) in pages.iter().enumerate().skip(buffers.len()) {
+            // Storage too: GPU skinning writes deformed copies in place.
+            let buffer = Buffer::new_slice::<u8>(
+                self.memory_allocator.clone(),
+                BufferCreateInfo {
+                    usage: BufferUsage::VERTEX_BUFFER
+                        | BufferUsage::INDEX_BUFFER
+                        | BufferUsage::STORAGE_BUFFER,
+                    ..Default::default()
+                },
+                AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                        | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                    ..Default::default()
+                },
+                size,
+            )
+            .map_err(|e| error(&e))?;
+            let mut held = meshes
+                .iter()
+                .zip(&placed)
+                .filter(|(_, placed)| placed.0 == page);
+            let name = match (held.next(), held.next()) {
+                (Some(((handle, ..), _)), None) if open != Some(page) => {
+                    asset_name(
+                        "Mesh",
+                        handle.key(),
+                        assets.meshes.path(*handle),
+                    )
+                }
+                _ => "Mesh page".into(),
+            };
+            name_object(&**buffer.buffer(), &name);
+            buffers.push(buffer);
+        }
+        for (&&(handle, mesh, revision, skinned), &(page, offset)) in
+            meshes.iter().zip(&placed)
+        {
+            let mut prepared =
+                write_mesh(&buffers[page], offset, handle, mesh, revision)?;
+            // A GPU-skinned copy moves without changing its revision, so
+            // its cooked bounds would cull it wrongly.
+            // ponytail: never culled; bound by the joints if that costs.
+            if skinned {
+                prepared.bounds = None;
+            }
+            self.counters.upload(
+                Upload::Assets,
+                prepared.vertices.size() + prepared.indices.size(),
+            );
+            self.prepared_meshes.insert(handle.key(), prepared);
+        }
+        self.open_page = open.map(|page| {
+            (Arc::downgrade(buffers[page].buffer()), pages[page].1)
         });
         Ok(())
     }
@@ -7890,12 +8325,7 @@ impl SceneRenderer {
         }
         let (order, mut batches, blended_start) =
             render_batch_order(&renderables, is_blended, |material| {
-                let mut group = material_group(assets.materials.get(material));
-                // A screen binds its own feed, so it shares no batch.
-                if screens.binary_search(&material.key()).is_ok() {
-                    group.0[0] = Some(!material.key());
-                }
-                group
+                batch_group(assets, &screens, material)
             });
         let sways: HashMap<u32, f32> = render_world
             .foliage_sways()
@@ -8895,61 +9325,6 @@ impl SceneRenderer {
         Ok(())
     }
 
-    fn prepare_mesh(
-        &self,
-        handle: Handle<MeshAsset>,
-        mesh: &MeshAsset,
-        source_revision: u64,
-    ) -> Result<PreparedMesh, SceneRenderError> {
-        // Storage too: GPU skinning writes deformed copies in place.
-        let vertices = Buffer::from_iter(
-            self.memory_allocator.clone(),
-            BufferCreateInfo {
-                usage: BufferUsage::VERTEX_BUFFER | BufferUsage::STORAGE_BUFFER,
-                ..Default::default()
-            },
-            AllocationCreateInfo {
-                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
-                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
-                ..Default::default()
-            },
-            mesh.vertices.iter().map(|vertex| SceneVertex {
-                position: vertex.position,
-                normal: vertex.normal,
-                uv: vertex.uv,
-                tangent: vertex.tangent,
-                color: vertex.color,
-            }),
-        )
-        .map_err(|error| SceneRenderError(error.to_string()))?;
-        let indices = Buffer::from_iter(
-            self.memory_allocator.clone(),
-            BufferCreateInfo {
-                usage: BufferUsage::INDEX_BUFFER,
-                ..Default::default()
-            },
-            AllocationCreateInfo {
-                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
-                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
-                ..Default::default()
-            },
-            mesh.indices.iter().copied(),
-        )
-        .map_err(|error| SceneRenderError(error.to_string()))?;
-        Ok(PreparedMesh {
-            handle,
-            vertices,
-            indices,
-            source_revision,
-            bounds: crate::runtime::picking::mesh_bounds(mesh).map(
-                |(min, max)| RenderBounds::Aabb {
-                    min: min.into(),
-                    max: max.into(),
-                },
-            ),
-        })
-    }
-
     /// Recreates the scene targets for a new extent or sample count. With
     /// more than one sample, the multisampled targets resolve into `hdr` and
     /// `depth`, so tone mapping, editor lines, and the depth pyramid always
@@ -9055,6 +9430,21 @@ fn lod_groups(assets: &AssetServer) -> HashMap<u64, &LodGroupAsset> {
 /// pipeline). Materials that agree share a batch, so a scene of many flat
 /// colors draws once per mesh.
 type MaterialGroup = ([Option<u64>; MATERIAL_TEXTURES], bool, u64, bool);
+
+/// `material`'s group among the objects of a frame showing `screens`
+/// (sorted material keys). A screen binds its own feed, so it shares no
+/// batch.
+fn batch_group(
+    assets: &AssetServer,
+    screens: &[u64],
+    material: Handle<MaterialAsset>,
+) -> MaterialGroup {
+    let mut group = material_group(assets.materials.get(material));
+    if screens.binary_search(&material.key()).is_ok() {
+        group.0[0] = Some(!material.key());
+    }
+    group
+}
 
 fn material_group(material: Option<&MaterialAsset>) -> MaterialGroup {
     use std::hash::{Hash, Hasher};
@@ -9628,6 +10018,90 @@ fn draw_instances(
     Ok(())
 }
 
+/// Writes `mesh` into `page` at byte `offset`, vertices first and indices
+/// right after them. Each write locks only the mesh's own range, which no
+/// in-flight frame reads: [`PreparedMesh::page`] binds the open page only
+/// up to the meshes already in it.
+fn write_mesh(
+    page: &Subbuffer<[u8]>,
+    offset: DeviceSize,
+    handle: Handle<MeshAsset>,
+    mesh: &MeshAsset,
+    source_revision: u64,
+) -> Result<PreparedMesh, SceneRenderError> {
+    let error = |error: &dyn Display| SceneRenderError(error.to_string());
+    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+        return Err(SceneRenderError(
+            "a mesh needs vertices and indices".into(),
+        ));
+    }
+    let index =
+        offset + (mesh.vertices.len() * size_of::<SceneVertex>()) as u64;
+    let vertices = page
+        .clone()
+        .slice(offset..index)
+        .reinterpret::<[SceneVertex]>();
+    let indices = page
+        .clone()
+        .slice(index..index + (mesh.indices.len() * size_of::<u32>()) as u64)
+        .reinterpret::<[u32]>();
+    for (slot, vertex) in vertices
+        .write()
+        .map_err(|e| error(&e))?
+        .iter_mut()
+        .zip(&mesh.vertices)
+    {
+        *slot = SceneVertex {
+            position: vertex.position,
+            normal: vertex.normal,
+            uv: vertex.uv,
+            tangent: vertex.tangent,
+            color: vertex.color,
+        };
+    }
+    indices
+        .write()
+        .map_err(|e| error(&e))?
+        .copy_from_slice(&mesh.indices);
+    Ok(PreparedMesh {
+        handle,
+        vertices,
+        indices,
+        source_revision,
+        bounds: crate::runtime::picking::mesh_bounds(mesh).map(|(min, max)| {
+            RenderBounds::Aabb {
+                min: min.into(),
+                max: max.into(),
+            }
+        }),
+    })
+}
+
+/// Draws the commands `draws` of `draw_commands` in as few calls as the
+/// device's `max_draws` per call allows, and counts the calls.
+fn draw_indirect_runs(
+    commands: &mut AutoCommandBufferBuilder<PrimaryAutoCommandBuffer>,
+    draw_commands: &Subbuffer<[DrawIndexedIndirectCommand]>,
+    draws: std::ops::Range<u64>,
+    max_draws: u64,
+    recorded: &Cell<RenderCounters>,
+) -> Result<(), SceneRenderError> {
+    let mut start = draws.start;
+    while start < draws.end {
+        let end = draws.end.min(start + max_draws.max(1));
+        unsafe {
+            commands
+                .draw_indexed_indirect(draw_commands.clone().slice(start..end))
+                .map_err(|error| SceneRenderError(error.to_string()))?;
+        }
+        let mut value = recorded.get();
+        value.draw_calls += 1;
+        recorded.set(value);
+        start = end;
+    }
+    Ok(())
+}
+
 /// Adds recorded draws, dispatches, and triangles to `counters`.
 fn count_work(
     counters: &Cell<RenderCounters>,
@@ -9637,7 +10111,17 @@ fn count_work(
 ) {
     let mut value = counters.get();
     value.draws += draws;
+    value.draw_calls += draws;
     value.dispatches += dispatches;
+    value.triangles += triangles;
+    counters.set(value);
+}
+
+/// Adds a draw command that a multi-draw call records with others; the
+/// call itself counts in [`draw_indirect_runs`].
+fn count_merged(counters: &Cell<RenderCounters>, triangles: u64) {
+    let mut value = counters.get();
+    value.draws += 1;
     value.triangles += triangles;
     counters.set(value);
 }
@@ -9703,12 +10187,15 @@ type GpuCullSet = (
 /// buffer's length per LOD level so each group and level writes into its
 /// own range, and one draw command per batch draw and per blended instance,
 /// in that order, with a zero instance count for the pass to count up.
+/// With `multi_draw` the batch draws also locate their mesh in its page and
+/// their range of the visible list, for `draw_batches` to merge.
 fn gpu_cull_buffers(
     allocator: &SubbufferAllocator,
     instances: &PreparedRenderInstances,
     meshes: &HashMap<u64, PreparedMesh>,
+    multi_draw: bool,
 ) -> Result<GpuCullBuffers, SceneRenderError> {
-    let draws = instances
+    let mut draws = instances
         .draw_meshes
         .iter()
         .copied()
@@ -9720,6 +10207,20 @@ fn gpu_cull_buffers(
             ..Default::default()
         })
         .collect::<Vec<_>>();
+    if multi_draw {
+        let instance_total = instances.cull_source.len() as u32;
+        for batch in &instances.batches {
+            for level in 0..batch.levels {
+                let draw = (batch.first_draw + level) as usize;
+                if let Some(mesh) = meshes.get(&instances.draw_meshes[draw]) {
+                    draws[draw] = mesh.command(
+                        0,
+                        batch.first_instance + level * instance_total,
+                    );
+                }
+            }
+        }
+    }
     // Fresh suballocations, so no in-flight frame reads what the host
     // writes or the pass overwrites.
     let draw_commands = allocator
@@ -13964,6 +14465,45 @@ mod tests {
     }
 
     #[test]
+    fn place_meshes_fill_the_open_page_then_open_a_bigger_one() {
+        // A first mesh opens the smallest page.
+        let (mut pages, mut open) = (Vec::new(), None);
+        assert_eq!(place_meshes(&mut pages, &mut open, &[(64, 12)]), [(0, 0)]);
+        assert_eq!((pages, open), (vec![(MESH_PAGE_MIN, 256)], Some(0)));
+        // Later meshes fill the open page; one that does not fit opens a
+        // page twice as big, and later ones fill that. A mesh above the
+        // page size gets an exact page and leaves the open page open.
+        let mut pages = vec![(MESH_PAGE_MIN, 512)];
+        let mut open = Some(0);
+        let big = MESH_PAGE_BYTES + 1;
+        let placed = place_meshes(
+            &mut pages,
+            &mut open,
+            &[(640, 36), (MESH_PAGE_MIN, 0), (big, 0), (64, 12)],
+        );
+        assert_eq!(placed, [(0, 512), (1, 0), (2, 0), (1, MESH_PAGE_MIN)]);
+        let exact = big.next_multiple_of(MESH_PAGE_ALIGN);
+        assert_eq!(
+            pages,
+            [
+                (MESH_PAGE_MIN, 1280),
+                (2 * MESH_PAGE_MIN, MESH_PAGE_MIN + 256),
+                (exact, exact),
+            ]
+        );
+        assert_eq!(open, Some(1));
+        // A new page is as big as what the frame still places, up to the
+        // page size.
+        let placed = place_meshes(
+            &mut pages,
+            &mut open,
+            &[(MESH_PAGE_BYTES / 2, 0), (MESH_PAGE_BYTES / 2, 0)],
+        );
+        assert_eq!(placed, [(3, 0), (3, MESH_PAGE_BYTES / 2)]);
+        assert_eq!(pages[3], (MESH_PAGE_BYTES, MESH_PAGE_BYTES));
+    }
+
+    #[test]
     fn shadow_runs_merge_short_gaps_and_take_the_finest_level() {
         // Kept: 10, 11 (level 2), 20 (level 1), 100 (level 3).
         let keep = |instance: u32| match instance {
@@ -17132,89 +17672,98 @@ mod tests {
             return;
         }
         use crate::assets::Assets;
-        // A quad seen from behind, lit from the camera side with no ambient
-        // light; returns the center [r, g, b].
-        let render = |light: Vector3<f32>,
-                      material: &dyn Fn(
-            &mut Assets<TextureAsset>,
-        ) -> MaterialAsset| {
-            let mut scene = SlabScene::new(&[(0.0, MaterialAsset::default())]);
-            turn_into_back_quad(&mut scene, 0, Vector3::zeros());
-            let handle = scene.render_world.renderables[0].material;
-            let material = material(&mut scene.assets.textures);
-            *scene.assets.materials.get_mut(handle).unwrap() = material;
-            scene.render_world.ambient_light =
-                Some(crate::runtime::AmbientLight {
-                    color: [0.0; 3],
-                    intensity: 0.0,
-                });
-            push_directional_light(&mut scene, light, 50_000.0, false);
-            let before = scene.now();
-            scene
-                .render(before)
-                .then_signal_fence_and_flush()
-                .unwrap()
-                .wait(None)
-                .unwrap();
-            let [b, g, r, _] = scene.center_pixel();
-            [r, g, b]
-        };
-        let facing = -Vector3::z();
-        let sides = |double_sided: bool| {
-            move |_: &mut Assets<TextureAsset>| MaterialAsset {
+        // With merged multi-draw calls (where the device has them) and with
+        // one draw per mesh.
+        for multi_draw in [true, false] {
+            // A quad seen from behind, lit from the camera side with no ambient
+            // light; returns the center [r, g, b].
+            let render = |light: Vector3<f32>,
+                          material: &dyn Fn(
+                &mut Assets<TextureAsset>,
+            ) -> MaterialAsset| {
+                let mut scene =
+                    SlabScene::new(&[(0.0, MaterialAsset::default())]);
+                scene.renderer.multi_draw &= multi_draw;
+                turn_into_back_quad(&mut scene, 0, Vector3::zeros());
+                let handle = scene.render_world.renderables[0].material;
+                let material = material(&mut scene.assets.textures);
+                *scene.assets.materials.get_mut(handle).unwrap() = material;
+                scene.render_world.ambient_light =
+                    Some(crate::runtime::AmbientLight {
+                        color: [0.0; 3],
+                        intensity: 0.0,
+                    });
+                push_directional_light(&mut scene, light, 50_000.0, false);
+                let before = scene.now();
+                scene
+                    .render(before)
+                    .then_signal_fence_and_flush()
+                    .unwrap()
+                    .wait(None)
+                    .unwrap();
+                let [b, g, r, _] = scene.center_pixel();
+                [r, g, b]
+            };
+            let facing = -Vector3::z();
+            let sides = |double_sided: bool| {
+                move |_: &mut Assets<TextureAsset>| MaterialAsset {
+                    roughness: 1.0,
+                    double_sided,
+                    ..MaterialAsset::default()
+                }
+            };
+            assert_eq!(
+                render(facing, &sides(false)),
+                [0, 0, 0],
+                "single-sided back face is culled"
+            );
+            let lit = render(facing, &sides(true))[0];
+            assert!(
+                lit > 150,
+                "back face lit as if it faced the light, got {lit}"
+            );
+
+            // A masked material takes the same pipelines.
+            let masked = render(facing, &|_| MaterialAsset {
                 roughness: 1.0,
-                double_sided,
+                alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+                double_sided: true,
                 ..MaterialAsset::default()
-            }
-        };
-        assert_eq!(
-            render(facing, &sides(false)),
-            [0, 0, 0],
-            "single-sided back face is culled"
-        );
-        let lit = render(facing, &sides(true))[0];
-        assert!(
-            lit > 150,
-            "back face lit as if it faced the light, got {lit}"
-        );
+            })[0];
+            assert!(masked > 150, "masked back face draws, got {masked}");
 
-        // A masked material takes the same pipelines.
-        let masked = render(facing, &|_| MaterialAsset {
-            roughness: 1.0,
-            alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
-            double_sided: true,
-            ..MaterialAsset::default()
-        })[0];
-        assert!(masked > 150, "masked back face draws, got {masked}");
-
-        // The normal map bends the back face's normal in the tangent frame
-        // seen from that side. The turned quad's tangent is -X, so
-        // tangent-space (1, 0, 1) on the front leans to -X; mirrored to the
-        // back it leans to +X, toward a light from +X.
-        let texture = |rgba: [u8; 4]| TextureAsset {
-            size: [1, 1],
-            rgba8: rgba.to_vec(),
-            color_space: TextureColorSpace::Linear,
-            sampler: TextureSampler::default(),
-        };
-        let mapped = |rgba: Option<[u8; 4]>| {
-            move |textures: &mut Assets<TextureAsset>| MaterialAsset {
-                normal_texture: rgba.map(|rgba| textures.insert(texture(rgba))),
-                ..sides(true)(textures)
-            }
-        };
-        let grazing = Vector3::new(-1.0, 0.0, -1.0);
-        let flat = render(grazing, &mapped(None))[0];
-        let neutral = render(grazing, &mapped(Some([128, 128, 255, 255])))[0];
-        let tilted = render(grazing, &mapped(Some([218, 128, 218, 255])))[0];
-        assert!(
-            neutral.abs_diff(flat) <= 3,
-            "flat normal map keeps the back face lit: {neutral} vs {flat}"
-        );
-        assert!(
-            tilted > flat + 15,
-            "normal map {tilted} vs flat {flat} on the back face"
-        );
+            // The normal map bends the back face's normal in the tangent frame
+            // seen from that side. The turned quad's tangent is -X, so
+            // tangent-space (1, 0, 1) on the front leans to -X; mirrored to the
+            // back it leans to +X, toward a light from +X.
+            let texture = |rgba: [u8; 4]| TextureAsset {
+                size: [1, 1],
+                rgba8: rgba.to_vec(),
+                color_space: TextureColorSpace::Linear,
+                sampler: TextureSampler::default(),
+            };
+            let mapped = |rgba: Option<[u8; 4]>| {
+                move |textures: &mut Assets<TextureAsset>| MaterialAsset {
+                    normal_texture: rgba
+                        .map(|rgba| textures.insert(texture(rgba))),
+                    ..sides(true)(textures)
+                }
+            };
+            let grazing = Vector3::new(-1.0, 0.0, -1.0);
+            let flat = render(grazing, &mapped(None))[0];
+            let neutral =
+                render(grazing, &mapped(Some([128, 128, 255, 255])))[0];
+            let tilted =
+                render(grazing, &mapped(Some([218, 128, 218, 255])))[0];
+            assert!(
+                neutral.abs_diff(flat) <= 3,
+                "flat normal map keeps the back face lit: {neutral} vs {flat}"
+            );
+            assert!(
+                tilted > flat + 15,
+                "normal map {tilted} vs flat {flat} on the back face"
+            );
+        }
     }
 
     #[test]
@@ -17248,7 +17797,9 @@ mod tests {
             true,
         );
         let occluder = scene.render_world.renderables[1].material;
-        let mut frame = |double_sided: bool| {
+        let merged = scene.renderer.multi_draw;
+        let mut frame = |double_sided: bool, multi_draw: bool| {
+            scene.renderer.multi_draw = merged && multi_draw;
             scene
                 .assets
                 .materials
@@ -17266,10 +17817,103 @@ mod tests {
                 .unwrap();
             scene.center_pixel()[2]
         };
-        let lit = frame(false);
-        assert!(lit > 150, "single-sided back face casts nothing, got {lit}");
-        let shadowed = frame(true);
-        assert!(shadowed < 30, "double-sided quad casts, got {shadowed}");
+        // With merged multi-draw calls (where the device has them) and with
+        // one draw per mesh.
+        for multi_draw in [true, false] {
+            let lit = frame(false, multi_draw);
+            assert!(
+                lit > 150,
+                "single-sided back face casts nothing ({multi_draw}), got {lit}"
+            );
+            let shadowed = frame(true, multi_draw);
+            assert!(
+                shadowed < 30,
+                "double-sided quad casts ({multi_draw}), got {shadowed}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
+    )]
+    fn merged_draws_switch_pipelines_between_single_and_double_sided() {
+        if vulkano::VulkanLibrary::new().is_err() {
+            eprintln!("skipping: no Vulkan driver present");
+            return;
+        }
+        // Two back-turned quads of one mesh, so one page: a double-sided
+        // strip over y = 0.5 and a single-sided one under y = -0.5. Merged
+        // draws must bind the right pipeline for each in the shadow pass and
+        // the scene pass, or both strips draw (or cast) alike.
+        let strips = |scene: &mut SlabScene, first: usize, x: f32, z: f32| {
+            for (index, y) in [(first, 0.5), (first + 1, -0.5)] {
+                turn_into_back_quad(scene, index, Vector3::zeros());
+                scene.render_world.renderables[index].transform.matrix =
+                    (Matrix4::new_translation(&Vector3::new(x, y, z))
+                        * Matrix4::from_axis_angle(
+                            &Vector3::y_axis(),
+                            std::f32::consts::PI,
+                        )
+                        * Matrix4::new_nonuniform_scaling(&Vector3::new(
+                            4.0, 1.0, 1.0,
+                        )))
+                    .into();
+            }
+            let double = scene.render_world.renderables[first].material;
+            scene.assets.materials.get_mut(double).unwrap().double_sided = true;
+        };
+        let [top, bottom] = [[4, 2], [4, 5]];
+        for multi_draw in [true, false] {
+            // Scene pass: the double-sided strip draws, the other is culled.
+            let mut scene = SlabScene::new(&[
+                (0.0, MaterialAsset::default()),
+                (0.0, MaterialAsset::default()),
+            ]);
+            scene.renderer.multi_draw &= multi_draw;
+            strips(&mut scene, 0, 0.0, 0.0);
+            let shown = render_pixel(&mut scene, top);
+            let culled = render_pixel(&mut scene, bottom);
+            assert!(
+                shown[0] > 150,
+                "double-sided strip ({multi_draw}): {shown:?}"
+            );
+            assert_eq!(culled, [0, 0, 0], "single-sided strip ({multi_draw})");
+
+            // Shadow pass: the strips sit outside the view with their backs
+            // to the leaning light; only the double-sided one shades the
+            // floor.
+            let mut scene = SlabScene::new(&[
+                (0.0, MaterialAsset::default()),
+                (0.0, MaterialAsset::default()),
+                (0.0, MaterialAsset::default()),
+            ]);
+            scene.renderer.multi_draw &= multi_draw;
+            scene.render_world.ambient_light =
+                Some(crate::runtime::AmbientLight {
+                    color: [0.0; 3],
+                    intensity: 0.0,
+                });
+            scene.render_world.renderables[0].receive_shadows = true;
+            for caster in &mut scene.render_world.renderables[1..] {
+                caster.cast_shadows = true;
+            }
+            strips(&mut scene, 1, 5.0, 1.0);
+            push_directional_light(
+                &mut scene,
+                Vector3::new(-5.0, 0.0, -1.0),
+                500_000.0,
+                true,
+            );
+            let shaded = render_pixel(&mut scene, top)[0];
+            let lit = render_pixel(&mut scene, bottom)[0];
+            assert!(
+                shaded < 30,
+                "double-sided caster ({multi_draw}): {shaded}"
+            );
+            assert!(lit > 150, "single-sided caster ({multi_draw}): {lit}");
+        }
     }
 
     #[test]
@@ -17872,9 +18516,13 @@ mod tests {
             capabilities.multi_draw_indirect.supported,
             physical.supported_features().multi_draw_indirect
         );
+        // Merged mesh draws use multi-draw indirect wherever it exists.
+        assert_eq!(
+            capabilities.multi_draw_indirect.enabled,
+            capabilities.multi_draw_indirect.supported,
+        );
         // Nothing uses these yet, so the device must not pay for them.
         for capability in [
-            capabilities.multi_draw_indirect,
             capabilities.draw_indirect_count,
             capabilities.bindless_textures,
         ] {
@@ -18693,6 +19341,77 @@ mod tests {
         not(feature = "gpu-tests"),
         ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
     )]
+    fn later_meshes_join_the_open_page_and_sparse_pages_free() {
+        if vulkano::VulkanLibrary::new().is_err() {
+            eprintln!("skipping: no Vulkan driver present");
+            return;
+        }
+        let mut scene = SlabScene::new(&[(0.0, MaterialAsset::default())]);
+        let cube = scene.assets.meshes.get(scene.assets.fallback_mesh).cloned();
+        let cube = cube.unwrap();
+        let render = |scene: &mut SlabScene, mesh| {
+            let mut renderable = scene.render_world.renderables[0];
+            renderable.entity = bevy_ecs::entity::Entity::from_raw_u32(
+                scene.render_world.renderables.len() as u32 + 100,
+            )
+            .unwrap();
+            renderable.mesh = mesh;
+            scene.render_world.renderables.push(renderable);
+            scene.render_world.renderables_revision += 1;
+            let before = scene.now();
+            scene
+                .render(before)
+                .then_signal_fence_and_flush()
+                .unwrap()
+                .wait(None)
+                .unwrap();
+        };
+        let page = |scene: &SlabScene, mesh: Handle<MeshAsset>| {
+            scene.renderer.prepared_meshes[&mesh.key()]
+                .vertices
+                .buffer()
+                .clone()
+        };
+        let first = scene.assets.meshes.insert(cube.clone());
+        render(&mut scene, first);
+        let second = scene.assets.meshes.insert(cube.clone());
+        render(&mut scene, second);
+        let old = page(&scene, first);
+        assert!(
+            Arc::ptr_eq(&old, &page(&scene, second)),
+            "a mesh from a later frame joins the open page"
+        );
+        // Too big for what is left of the first page: it opens a bigger
+        // one, and the two cubes, a sliver of the closed first page, move
+        // to it so the first page frees.
+        let big = scene.assets.meshes.insert(MeshAsset {
+            vertices: vec![cube.vertices[0]; (MESH_PAGE_MIN / 48) as usize],
+            indices: vec![0, 1, 2],
+        });
+        render(&mut scene, big);
+        let new = page(&scene, big);
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert!(Arc::ptr_eq(&new, &page(&scene, first)));
+        assert!(Arc::ptr_eq(&new, &page(&scene, second)));
+        let weak = Arc::downgrade(&old);
+        drop(old);
+        for _ in 0..FRAMES_IN_FLIGHT {
+            let before = scene.now();
+            scene
+                .render(before)
+                .then_signal_fence_and_flush()
+                .unwrap()
+                .wait(None)
+                .unwrap();
+        }
+        assert!(weak.upgrade().is_none(), "the sparse page frees");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
+    )]
     fn removed_mesh_assets_leave_the_gpu_cache() {
         if vulkano::VulkanLibrary::new().is_err() {
             eprintln!("skipping: no Vulkan driver present");
@@ -18711,18 +19430,31 @@ mod tests {
             .wait(None)
             .unwrap();
         assert!(scene.renderer.prepared_meshes.contains_key(&mesh.key()));
+        let page = Arc::downgrade(
+            scene.renderer.prepared_meshes[&mesh.key()]
+                .vertices
+                .buffer(),
+        );
 
-        scene.render_world.renderables[0].mesh = scene.assets.fallback_mesh;
+        // Nothing new uploads into the page, so it holds only the mesh.
+        scene.render_world.renderables.clear();
         scene.render_world.renderables_revision += 1;
         scene.assets.meshes.remove(mesh).unwrap();
-        let before = scene.now();
-        scene
-            .render(before)
-            .then_signal_fence_and_flush()
-            .unwrap()
-            .wait(None)
-            .unwrap();
+        // Later frames release the command buffers that bound the page.
+        for _ in 0..=FRAMES_IN_FLIGHT {
+            let before = scene.now();
+            scene
+                .render(before)
+                .then_signal_fence_and_flush()
+                .unwrap()
+                .wait(None)
+                .unwrap();
+        }
         assert!(!scene.renderer.prepared_meshes.contains_key(&mesh.key()));
+        assert!(
+            page.upgrade().is_none(),
+            "the page frees with its last mesh"
+        );
     }
 
     #[test]
@@ -22669,7 +23401,13 @@ mod tests {
                     })
                 })
                 .collect();
+        // A mesh per cube, as streamed worlds have: uploaded together, they
+        // share one page and draw merged on a multi-draw device.
         let mesh = scene.assets.fallback_mesh;
+        let cube = scene.assets.meshes.get(mesh).cloned().unwrap();
+        let meshes: Vec<_> = (0..135)
+            .map(|_| scene.assets.meshes.insert(cube.clone()))
+            .collect();
         for index in 0..135u32 {
             let x = (index % 9) as f32 * 2.0 - 8.0;
             let y = ((index / 9) % 5) as f32 * 2.0 - 4.0;
@@ -22684,7 +23422,7 @@ mod tests {
                         )) * Matrix4::new_scaling(0.8))
                         .into(),
                     },
-                    mesh,
+                    mesh: meshes[index as usize],
                     material: materials[index as usize % 3],
                     cast_shadows: true,
                     receive_shadows: true,
@@ -22726,20 +23464,61 @@ mod tests {
                     .wait(None)
                     .unwrap();
             }
-            (scene.pixels(), scene.renderer.last_culling_path())
+            let counters = scene.renderer.render_counters();
+            (scene.pixels(), scene.renderer.last_culling_path(), counters)
         };
-        let (all, path) = frame(&mut scene, CullingMode::Disabled);
+        // With multi-draw the cubes draw in a few calls; without, one each.
+        // The scene pass counts alone: shadow cascades merge hundreds of
+        // draws into a few calls and would hide one call per scene draw.
+        let merged = scene.renderer.multi_draw;
+        let calls = |scene: &mut SlabScene, mode| {
+            scene.render_world.directional_lights[0].light.shadows = false;
+            let (_, _, counters) = frame(scene, mode);
+            scene.render_world.directional_lights[0].light.shadows = true;
+            // About 5 calls for 400 to 650 draws over the scene's passes.
+            if merged {
+                assert!(
+                    counters.draw_calls * 20 < counters.draws,
+                    "{mode:?}: {} calls for {} draws",
+                    counters.draw_calls,
+                    counters.draws
+                );
+            } else {
+                assert_eq!(counters.draw_calls, counters.draws);
+            }
+        };
+        let (all, path, _) = frame(&mut scene, CullingMode::Disabled);
         assert_eq!(path, CullingPath::Direct);
-        let (frustum, path) = frame(&mut scene, CullingMode::Frustum);
+        let (frustum, path, _) = frame(&mut scene, CullingMode::Frustum);
         assert_eq!(path, CullingPath::Cpu);
+        // A frame where nothing changed packs and uploads no instances.
+        let packed = |scene: &SlabScene| {
+            let prepared = scene.renderer.prepared_instances.as_ref().unwrap();
+            (
+                prepared.instances.buffer().clone(),
+                prepared.instances.offset(),
+            )
+        };
+        let (buffer, offset) = packed(&scene);
+        let before = scene.now();
+        scene
+            .render(before)
+            .then_signal_fence_and_flush()
+            .unwrap()
+            .wait(None)
+            .unwrap();
+        let (still, still_offset) = packed(&scene);
+        assert!(Arc::ptr_eq(&buffer, &still) && offset == still_offset);
         let culled = scene.renderer.last_frame_culled().unwrap();
         assert!(
             culled > 40,
             "the CPU path culls the off-view cubes: {culled}"
         );
-        let (occlusion, path) =
+        calls(&mut scene, CullingMode::Frustum);
+        let (occlusion, path, _) =
             frame(&mut scene, CullingMode::FrustumAndOcclusion);
         assert_eq!(path, CullingPath::GpuOcclusion);
+        calls(&mut scene, CullingMode::FrustumAndOcclusion);
         // Far-off filler pushes the scene to the GPU frustum path's size.
         for index in
             scene.render_world.renderables.len()..GPU_CULL_MIN_INSTANCES
@@ -22764,8 +23543,9 @@ mod tests {
                 },
             );
         }
-        let (gpu, path) = frame(&mut scene, CullingMode::Frustum);
+        let (gpu, path, _) = frame(&mut scene, CullingMode::Frustum);
         assert_eq!(path, CullingPath::Gpu);
+        calls(&mut scene, CullingMode::Frustum);
         let differing = |a: &[u8], b: &[u8]| {
             a.iter().zip(b).filter(|(a, b)| a != b).count()
         };
@@ -22773,6 +23553,29 @@ mod tests {
         assert_eq!(differing(&all, &frustum), 0, "CPU frustum culling");
         assert_eq!(differing(&all, &occlusion), 0, "GPU occlusion culling");
         assert_eq!(differing(&all, &gpu), 0, "GPU frustum culling");
+        let pages = &scene.renderer.prepared_meshes;
+        assert!(
+            meshes.iter().all(|mesh| Arc::ptr_eq(
+                pages[&mesh.key()].vertices.buffer(),
+                pages[&meshes[0].key()].vertices.buffer(),
+            )),
+            "meshes uploaded together share a page"
+        );
+        // One draw per mesh, as on a device without multi-draw.
+        scene.renderer.multi_draw = false;
+        for mode in [
+            CullingMode::Disabled,
+            CullingMode::Frustum,
+            CullingMode::FrustumAndOcclusion,
+        ] {
+            let (single, _, counters) = frame(&mut scene, mode);
+            assert_eq!(counters.draw_calls, counters.draws);
+            assert_eq!(
+                differing(&all, &single),
+                0,
+                "{mode:?} with merged draws {merged} and without"
+            );
+        }
     }
 
     #[test]
@@ -24730,11 +25533,9 @@ mod tests {
         let frame_one = Arc::new(
             scene.render(before).then_signal_fence_and_flush().unwrap(),
         );
-        let old_vertices = Arc::downgrade(
-            scene.renderer.prepared_meshes[&mesh.key()]
-                .vertices
-                .buffer(),
-        );
+        let old = &scene.renderer.prepared_meshes[&mesh.key()];
+        let old_vertices = Arc::downgrade(old.vertices.buffer());
+        let old_end = old.indices.offset() + old.indices.size();
 
         // Hot reload between frames: shrink the slab out of the center pixel.
         for vertex in &mut scene.assets.meshes.get_mut(mesh).unwrap().vertices {
@@ -24752,19 +25553,15 @@ mod tests {
             .unwrap();
         let [b, g, r, _] = scene.center_pixel();
         assert_eq!([b, g, r], [0, 0, 0], "frame 2 draws the reloaded mesh");
-        drop(frame_one);
-        // The renderer drops completed frame fences on its next frame.
-        let before = scene.now();
-        scene
-            .render(before)
-            .then_signal_fence_and_flush()
-            .unwrap()
-            .wait(None)
-            .unwrap();
-        assert!(
-            old_vertices.upgrade().is_none(),
-            "old buffers are freed once every referencing frame completed"
-        );
+        // The reloaded copy joins the open page past the bytes frame 1
+        // reads, so writing it never races frame 1. The page frees with
+        // its last mesh, as `removed_mesh_assets_leave_the_gpu_cache` checks.
+        let new = &scene.renderer.prepared_meshes[&mesh.key()];
+        assert!(std::ptr::eq(
+            Arc::as_ptr(new.vertices.buffer()),
+            old_vertices.as_ptr()
+        ));
+        assert!(new.vertices.offset() >= old_end);
     }
 
     #[test]

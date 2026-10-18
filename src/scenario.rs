@@ -2978,6 +2978,7 @@ fn perf_report(tick_ms: &[f64], render: Option<Value>) -> PerfReport {
         environment["driver"] = meta["driver"].clone();
         counters = json!({
             "draws": meta["draws"],
+            "draw_calls": meta["draw_calls"],
             "triangles": meta["triangles"],
             "visible_instances": meta["visible_instances"],
             "gpu_ms": meta["gpu_ms"],
