@@ -540,6 +540,7 @@ impl HeadlessCapture {
             "quality": resolve_quality(requested, self.renderer.capabilities()),
             "requested_quality": requested,
             "draws": counters.draws,
+            "draw_calls": counters.draw_calls,
             "triangles": counters.triangles,
             "visible_instances": counters.visible_instances,
             "dropped_lights": capacity.dropped_lights,

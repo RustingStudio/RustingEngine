@@ -449,6 +449,16 @@ With thousands of bodies, a few per-body costs decide the frame rate:
   `rusting test --json` adds up every pass that draws a mesh, so it can be
   a multiple of the mesh count. For models, use level of detail
   (`rusting docs show guide/look-and-feel`).
+- Draw calls. `perf.render.draws` counts draw commands, one per mesh in
+  view for the scene and for each shadow cascade; `perf.render.draw_calls`
+  counts the calls the CPU records, each a few microseconds. On a GPU with
+  multi-draw indirect (desktop GPUs and most others) meshes created or
+  edited in the same frame share a GPU page of up to 16 MiB, and one call
+  draws every mesh of a page with the same material textures, so
+  `draw_calls` can be a tenth of `draws`; elsewhere the two are equal. An
+  object that does not move or change is neither packed nor uploaded
+  again, so a world kept as one `spawn_mesh` object per chunk costs well
+  under a microsecond of CPU per object a frame.
 - `scene.state_hash(class)` reads every object in the class: about 5 ms
   for 40,000 bodies. Call it on checkpoint ticks (every 30 ticks, or where
   a scenario checks it), not in every `update`.

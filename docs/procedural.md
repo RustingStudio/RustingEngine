@@ -135,6 +135,10 @@ time: `scene.create_mesh(road.asset())` returns a handle, and
 `scene.spawn_mesh("Road", transform, handle, material)` creates an object
 that draws it. `scene.edit_mesh(handle, |mesh| ...)` changes the mesh in
 place, and every object that draws it shows the change on the next frame.
+Meshes made or edited in one frame share GPU memory and draw in few calls,
+so one object per chunk of a streamed world is fine: an object that does
+not move or change costs almost nothing per frame (see "Many bodies: what
+costs time" in `rusting docs show manual/concepts`).
 A vertex's `color` multiplies the material's base color;
 `rusting docs show api/MeshAsset` lists the fields. A `TriangleMesh` collider
 on the same entity collides with the exact surface (for fixed geometry); a
