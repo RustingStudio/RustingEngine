@@ -512,6 +512,14 @@ fn run_command(args: &[String]) -> CliResult {
                         Some(path) => options.out = Some(path.into()),
                         _ => return usage("--out requires a file"),
                     },
+                    "--jobs" => match flags.next().map(|v| v.parse()) {
+                        Some(Ok(jobs)) if jobs > 0 => options.jobs = Some(jobs),
+                        _ => {
+                            return usage(
+                                "--jobs requires a count of 1 or more",
+                            )
+                        }
+                    },
                     "--seed" => match flags.next().map(|v| v.parse()) {
                         Some(Ok(seed)) => options.seed = Some(seed),
                         _ => return usage("--seed requires a whole number"),
@@ -1924,6 +1932,17 @@ mod tests {
             "--keep-going".into(),
         ]);
         assert_ne!(result.diagnostics[0].code, "CLI_USAGE");
+        let jobs = |count: &str| {
+            execute(&[
+                "test".into(),
+                "/no/such/project".into(),
+                "tests".into(),
+                "--jobs".into(),
+                count.into(),
+            ])
+        };
+        assert_ne!(jobs("2").diagnostics[0].code, "CLI_USAGE");
+        assert!(jobs("0").diagnostics[0].message.contains("--jobs requires"));
     }
 
     #[test]

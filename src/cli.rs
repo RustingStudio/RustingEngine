@@ -5446,6 +5446,12 @@ pub struct RunOptions {
     /// Load this scene instead of the cooked main scene, through
     /// `RUSTING_SCENE_PATH`, such as a generated scene being checked.
     pub scene: Option<PathBuf>,
+    /// How many scenarios of a folder run at once (`--jobs`); `None` is
+    /// [`default_jobs`] of the CPUs.
+    pub jobs: Option<usize>,
+    /// Seconds a scenario may go without a finished tick before it fails,
+    /// passed to the game as [`crate::scenario::STALL_SECS_ENV`].
+    pub stall_secs: Option<u64>,
 }
 
 /// Cooks the main scene, builds the game, and runs it as a debug session:
@@ -5776,6 +5782,9 @@ fn run_game_project_once(root: &Path, options: RunOptions) -> CliResult {
         if options.keep_going {
             game.env(crate::scenario::KEEP_GOING_ENV, "1");
         }
+        if let Some(secs) = options.stall_secs {
+            game.env(crate::scenario::STALL_SECS_ENV, secs.to_string());
+        }
         if !options.without.is_empty() {
             game.env(crate::project::WITHOUT_ENV, options.without.join(","));
         }
@@ -5978,9 +5987,32 @@ fn folder_log_entry(step: &Value) -> Value {
     entry
 }
 
-/// Runs every `.json` scenario in `folder`, in name order, and fails when
-/// any of them fails. The game is cooked and built once, before the first
-/// scenario, and every scenario runs that build.
+/// How many scenarios of a folder run at once without `--jobs`: a quarter
+/// of the CPUs, 1 to 4, since each game already runs several worker
+/// threads.
+pub fn default_jobs(cpus: usize) -> usize {
+    (cpus / 4).clamp(1, 4)
+}
+
+/// Whether a scenario file sets any `budgets`: its tick times (and, to be
+/// safe, its counts) are checked, so it runs alone, not beside others. A
+/// file that does not parse has none; its run reports the error.
+fn scenario_has_budgets(path: &Path) -> bool {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|scenario| {
+            scenario["budgets"]
+                .as_object()
+                .is_some_and(|budgets| budgets.values().any(|v| !v.is_null()))
+        })
+}
+
+/// Runs every `.json` scenario in `folder` and fails when any of them
+/// fails. The game is cooked and built once, before the first scenario,
+/// and every scenario runs that build. Up to `options.jobs` scenarios run
+/// at once; scenarios with `budgets` run one at a time before the rest.
+/// Results are listed in name order either way.
 pub fn test_game_folder(
     root: &Path,
     folder: &Path,
@@ -6017,16 +6049,87 @@ pub fn test_game_folder(
             Err(result) => return result,
         }
     }
-    let mut runs = Vec::new();
-    let mut first_failure = None;
-    for file in files {
-        let result = run_game_project(
+    let jobs = options
+        .jobs
+        .unwrap_or_else(|| {
+            default_jobs(
+                std::thread::available_parallelism().map_or(1, |n| n.get()),
+            )
+        })
+        .max(1);
+    let (alone, together): (Vec<usize>, Vec<usize>) = (0..files.len())
+        .partition(|&index| jobs > 1 && scenario_has_budgets(&files[index]));
+    // The count that actually runs at once.
+    let jobs = jobs.min(together.len()).max(1);
+    // Games sharing the CPUs take longer per tick; scale the time limits,
+    // the stall limit only when the caller set none.
+    if jobs > 1 {
+        options.timeout = options.timeout.map(|timeout| timeout * jobs as u32);
+        if std::env::var_os(crate::scenario::STALL_SECS_ENV).is_none() {
+            options.stall_secs.get_or_insert(
+                crate::scenario::DEFAULT_STALL_SECS * jobs as u64,
+            );
+        }
+    }
+    let run = |index: usize| {
+        run_game_project(
             root,
             RunOptions {
-                scenario: Some(file.clone()),
+                scenario: Some(files[index].clone()),
                 ..options.clone()
             },
-        );
+        )
+    };
+    let mut results: Vec<Option<CliResult>> =
+        (0..files.len()).map(|_| None).collect();
+    // Budget runs go first, on a machine not yet busy from the others.
+    for &index in &alone {
+        results[index] = Some(run(index));
+    }
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    // Set when a worker panics, so the others start no new games.
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..jobs.min(together.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        let Some(&index) =
+                            together.get(next.fetch_add(1, Ordering::Relaxed))
+                        else {
+                            break;
+                        };
+                        let result = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| run(index)),
+                        );
+                        match result {
+                            Ok(result) => done.push((index, result)),
+                            Err(panic) => {
+                                stop.store(true, Ordering::Relaxed);
+                                std::panic::resume_unwind(panic);
+                            }
+                        }
+                    }
+                    done
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (index, result) in worker.join().unwrap() {
+                results[index] = Some(result);
+            }
+        }
+    });
+    let mut runs = Vec::new();
+    let mut first_failure = None;
+    // Every index ran: alone above, or taken by a worker that returned.
+    for (file, result) in files.into_iter().zip(
+        results
+            .into_iter()
+            .map(|result| result.expect("scenario ran")),
+    ) {
         let message = match result.diagnostics.first() {
             Some(diagnostic) if !result.ok => diagnostic.message.clone(),
             _ => format!(
@@ -6067,7 +6170,12 @@ pub fn test_game_folder(
             first_failure = Some(result);
         }
     }
-    let data = json!({"root": root, "build_ms": build_ms, "scenarios": runs});
+    let data = json!({
+        "root": root,
+        "build_ms": build_ms,
+        "jobs": jobs,
+        "scenarios": runs,
+    });
     // The editor's Agent panel shows the newest run from this file; a
     // `--without` run inverts pass and fail, so it is not saved there.
     if options.without.is_empty() {
@@ -7273,10 +7381,12 @@ name=$(cat \"$RUSTING_TEST_SCENARIO\")
             .unwrap();
         let options = RunOptions {
             built: Some((root.clone(), game)),
+            jobs: Some(1),
             ..RunOptions::default()
         };
         let result = test_game_folder(&root, &tests, options);
         assert!(result.ok, "{:?}", result.diagnostics);
+        assert_eq!(result.data["jobs"], 1);
         assert_eq!(result.data["scenarios"].as_array().unwrap().len(), 3);
         let runs = std::fs::read_to_string(root.join("runs")).unwrap();
         assert_eq!(runs, "a\nb\nc\n");
@@ -7287,6 +7397,96 @@ name=$(cat \"$RUSTING_TEST_SCENARIO\")
         assert!(!unbuilt.ok);
         assert!(unbuilt.data.get("scenarios").is_none());
         assert_eq!(std::fs::read_to_string(root.join("runs")).unwrap(), runs);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_jobs_default_to_a_quarter_of_the_cpus() {
+        assert_eq!(default_jobs(1), 1);
+        assert_eq!(default_jobs(7), 1);
+        assert_eq!(default_jobs(12), 3);
+        assert_eq!(default_jobs(64), 4);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_scenario_folder_runs_at_once_but_lists_in_name_order() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir()
+            .join(format!("rusting-test-jobs-{}", uuid::Uuid::new_v4()));
+        let tests = root.join("tests");
+        std::fs::create_dir_all(&tests).unwrap();
+        // Each file holds how long its game sleeps; `b` fails, and `d`
+        // and `e` have budgets, so they run alone before the rest.
+        for (name, body) in [
+            ("a", r#"{"sleep": "3"}"#),
+            ("b", r#"{"sleep": "0.3", "fail": true}"#),
+            ("c", r#"{"sleep": "0.1"}"#),
+            ("d", r#"{"sleep": "0.1", "budgets": {"p95_tick_ms": 16.7}}"#),
+            ("e", r#"{"sleep": "0", "budgets": {"max_draws": 10}}"#),
+            ("f", r#"{"sleep": "0", "budgets": {}}"#),
+        ] {
+            std::fs::write(tests.join(format!("{name}.json")), body).unwrap();
+        }
+        assert!(scenario_has_budgets(&tests.join("d.json")));
+        assert!(scenario_has_budgets(&tests.join("e.json")));
+        assert!(!scenario_has_budgets(&tests.join("f.json")));
+        assert!(!scenario_has_budgets(&tests.join("missing.json")));
+        let game = root.join("game");
+        std::fs::write(
+            &game,
+            "#!/bin/sh
+s=\"$RUSTING_TEST_SCENARIO\"; name=$(basename \"$s\" .json)
+\
+             sleep $(sed 's/.*\"sleep\": \"\\([0-9.]*\\)\".*/\\1/' \"$s\")
+\
+             echo \"$name $RUSTING_TEST_STALL_SECS\" >> runs
+\
+             fail=null; grep -q fail \"$s\" && \
+             fail='{\"tick\":1,\"step\":0,\"message\":\"no\"}'
+\
+             printf '{\"name\":\"%s\",\"seed\":0,\"passed\":true,\
+             \"ticks_run\":3,\"first_failure\":%s,\"steps\":[],\
+             \"captures\":[]}' \"$name\" \"$fail\" > \"$RUSTING_TEST_REPORT\"
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&game, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let options = RunOptions {
+            built: Some((root.clone(), game)),
+            jobs: Some(3),
+            ..RunOptions::default()
+        };
+        let result = test_game_folder(&root, &tests, options);
+        assert!(!result.ok);
+        assert_eq!(result.data["jobs"], 3);
+        let runs = result.data["scenarios"].as_array().unwrap();
+        let names: Vec<_> = runs
+            .iter()
+            .map(|run| {
+                Path::new(run["file"].as_str().unwrap())
+                    .file_stem()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, ["a", "b", "c", "d", "e", "f"]);
+        let passed: Vec<_> = runs.iter().map(|run| run["ok"] == true).collect();
+        assert_eq!(passed, [true, false, true, true, true, true]);
+        assert!(result.diagnostics[0].message.contains("no"));
+        // The budget ones ran alone first, then the rest at once, so the
+        // quick ones finished before `a`; the stall limit grew with the jobs.
+        let finished = std::fs::read_to_string(root.join("runs")).unwrap();
+        let order: Vec<_> = finished.lines().collect();
+        if std::env::var_os(crate::scenario::STALL_SECS_ENV).is_none() {
+            assert!(order.iter().all(|line| line.ends_with(" 180")));
+        }
+        let order: Vec<_> =
+            order.iter().map(|line| &line[..1]).collect::<Vec<_>>();
+        assert_eq!(order[..2], ["d", "e"], "{finished}");
+        assert_eq!(order[5], "a", "{finished}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

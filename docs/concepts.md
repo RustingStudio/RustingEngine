@@ -593,6 +593,18 @@ holds; its result in the report gives that tick as `passed_at_tick`, so a
 scenario can measure how long something took, such as an edit's round trip
 under simulated lag.
 
+`rusting test <project> tests` runs every scenario in the folder with one
+build, several at once: `--jobs N` sets how many (by default a quarter of
+the CPUs, from 1 to 4, since each game already uses several threads), and
+`--jobs 1` runs them one at a time. Results are listed in name order either
+way. A scenario with `budgets` runs alone before the others, so other games
+do not slow its ticks. While several run at once, `--timeout` (which applies
+to each scenario) and the stall limit are multiplied by their number, the
+stall limit only when `RUSTING_TEST_STALL_SECS` is unset; rendering
+scenarios share the GPU, and `--stderr` lines from different scenarios
+interleave. `build/scenario-report.json` holds the report of the scenario
+that finished last, and is removed when that one wrote none.
+
 A scenario stops at its first failed check. To list every failed check,
 including several at the same tick, set `"keep_going": true` in the
 scenario, pass `--keep-going` to `rusting test`, or set the environment
