@@ -2,12 +2,34 @@
 
 ## [2.6.1] - 2026-10-18
 
-Fixes for problems found while building a game on 2.6.0: game code can now build and draw its own meshes, read raw mouse movement for mouse look, and test that look in scenarios, and `rusting new` says which engine a new game uses. The editor gets three fixes left over from the code audit. Scenes, save files and game code from 2.6.0 work unchanged.
+Fixes for problems found while building a game on 2.6.0: game code can now build, draw and free its own meshes, read raw mouse movement for mouse look, and test that look in scenarios, and `rusting new` says which engine a new game uses. Materials can be double-sided, scenes with many objects record their draws several times faster, fog can follow the day and night light, scenarios report more and show progress, and the networking helpers can time, rebase and simulate each link on its own. The editor gets three fixes left over from the code audit.
+
+Save files and game code from 2.6.0 work unchanged, and 2.6.0 scenes still load, with three differences. Scenes saved by 2.6.1 use scene format 12, which 2.6.0 cannot open. Imported glTF materials marked `doubleSided`, which Blender sets by default, now draw their back faces. Simulated network conditions now give different delays and losses for the same seed, so tests that check exact lag timings may need new values.
 
 ### Game code
 
 - Game code can now draw meshes it builds itself, such as terrain chunks: `scene.create_mesh(mesh)` registers a mesh, `scene.spawn_mesh(name, transform, mesh, material)` shows it, and `scene.edit_mesh(handle, |mesh| ...)` changes it in place so every object using it updates on the next frame. `rusting docs show api/MeshAsset` explains the fields, including that a vertex color tints the material.
 - `scene.mouse_motion()` gives the raw mouse movement since the last frame, for a game's own mouse look. It keeps counting while the cursor is captured.
+- `scene.remove_mesh(handle)` frees a mesh made with `create_mesh`, such as a terrain chunk that went out of range. Its GPU copy is dropped on the next frame. It returns `false` for an unknown handle, a built-in shape or a mesh loaded from a file. An object still drawing a removed mesh shows the fallback cube, so despawn those objects first.
+- A project can set its random seed in `project.json` with `"seed": 42`. A scenario's own `seed` still wins, then `--seed` or `RUSTING_SEED`, then `project.json`, then a seed the game's plugin sets; with none of them the seed is 0.
+- The menus and UI guide (`rusting docs show guide/menus-and-ui`) now explains where to keep save files: `rusting_engine::project::user_data_folder()` gives the folder, honours `RUSTING_USER_DATA`, and may not exist yet, so create it first. Under `rusting test` each scenario gets its own empty folder.
+
+### Rendering
+
+- Materials can be double-sided, for leaves, cloth, paper and thin walls seen from both sides. Set `"double_sided": true` on a material, tick Double Sided in the editor's material inspector, or import a glTF model whose material is marked `doubleSided`. Back faces are lit as if they faced the viewer, normal maps and water ripples work on both sides, the object casts shadows from both sides, and it works with every alpha mode. See-through double-sided objects draw their back faces first, so the front stays on top.
+- Blender exports materials as double-sided unless Backface Culling is ticked, and double-sided objects cost about twice as many triangles in shadows. Tick Backface Culling in Blender, or set `"double_sided": false`, for closed models such as rocks and buildings.
+- Fog can follow the scene's lighting: `ambient_tint` (0 to 1, default 0) on the fog multiplies its color by the ambient light plus each sun's light, weighted by how high that sun stands. At 1, fog dims as the sun sets and at night, so the game no longer has to change the fog color every frame.
+- Scenes with many objects cost far less CPU to draw. Meshes now share large blocks of GPU memory, and the renderer draws many objects with one call where the GPU allows it: shadows always, and the scene itself when culling is on (Auto turns it on from 128 objects). In the game that found these problems, recording a frame went from 3.0 ms to 0.8 ms, and each object now costs well under a microsecond of CPU instead of about 7. Memory freed by `remove_mesh` is reused once most of its block is empty.
+- The performance report counts real draw calls as `draw_calls` (`perf.render.draw_calls` in scenario reports and budgets), beside the objects drawn.
+
+### Networking
+
+- `RateLimit::allow_at(peer, tick, dt)` counts by the fixed tick instead of the wall clock, so the same messages on the same ticks get the same answers every run.
+- `Prediction::rebase(tick, state, step)` moves a predicted player to a new state, such as after a teleport or respawn, and replays the newer inputs on top of it. `Prediction::is_stale(acked_tick)` then tells which host replies are from before the move, and `Smoothing::teleport()` shows the move at once instead of gliding.
+- `NetSession::simulate_link(peer, conditions)` gives one peer its own simulated lag and loss. The host can exempt its own local client, or lag one player and not the others.
+- Simulated lag no longer makes one client wait behind another: reliable messages keep their order per connection, as over real TCP (one connection per client, or one shared through a relay). `Closed` arrives only after every message held before it.
+- On loopback, unreliable messages now travel on their own channel, so simulated `loss` really drops them, the same way on every run. Through a relay they are still sent reliably. An unreliable message never arrives after its sender's `Disconnected` or the host's `Closed`.
+- Each link draws its simulated delays and losses from its own random stream, so the exact timings for a given seed differ from 2.6.0.
 
 ### Editor
 
@@ -23,6 +45,11 @@ Fixes for problems found while building a game on 2.6.0: game code can now build
 
 - Scenarios can move the mouse: `{"tick": 5, "mouse_motion": [40, -10]}` feeds that movement to the game on that tick.
 - `rusting new` now prints which engine folder the new game builds against, and `--engine-path <folder>` picks a different engine checkout.
+- Passed `within` checks now say on which tick they passed: `passed_at_tick` in `rusting test --json` (single scenario and folder runs) and in `build/scenario-report.json`.
+- A `report` step records values without checking them: `{"tick": 200, "report": ["counter:xp", "Player/transform/position"]}` prints `tick 200: report: ...` and stores the values in the step's `actual`, with `null` for a missing object or field. It never fails and repeats through `until`.
+- Scenarios can check text on the game's screen: `{"expect": {"ui_text": "needs Workbench"}}` passes when that text is drawn, and `"exists": false` checks that it is not. A failure lists the texts that were drawn. Game code can read them too with `RuntimeUi::texts()`.
+- A long scenario prints ``[rusting test] scenario `name`: still on tick N after S s`` every 5 seconds, so a slow test no longer looks stuck. The line goes to stderr, shows without `--stderr`, and is left out of failure output. In a debug build it suggests `rusting test --release`.
+- `rusting run --ticks N --out FILE` saves the end state to `FILE` (relative to the folder you run it from) instead of `build/final.rscene`, so several headless clients keep separate files. The file is replaced only when the run saves a new end state, so a crash keeps the old one. `--realtime` (or the `RUSTING_REALTIME` environment variable) runs one tick per fixed step of real time, for a headless client talking to a real-time server, and the reported time per tick leaves out the waits. Both flags need `--ticks`.
 
 ## [2.6.0] - 2026-10-17
 
