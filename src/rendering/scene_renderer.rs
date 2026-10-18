@@ -18318,6 +18318,37 @@ mod tests {
         not(feature = "gpu-tests"),
         ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
     )]
+    fn an_object_drawing_a_removed_mesh_draws_the_fallback() {
+        if vulkano::VulkanLibrary::new().is_err() {
+            eprintln!("skipping: no Vulkan driver present");
+            return;
+        }
+        // What `GameScene::remove_mesh` documents for an object left on it.
+        let mut scene = SlabScene::new(&[(0.0, MaterialAsset::default())]);
+        let mesh = scene.assets.meshes.insert(crate::assets::MeshAsset {
+            vertices: vec![crate::assets::MeshVertex::default(); 3],
+            indices: vec![0, 1, 2],
+        });
+        scene.render_world.renderables[0].mesh = mesh;
+        scene.render_world.renderables_revision += 1;
+        scene.assets.meshes.remove(mesh).unwrap();
+        let before = scene.now();
+        scene
+            .render(before)
+            .then_signal_fence_and_flush()
+            .unwrap()
+            .wait(None)
+            .unwrap();
+        let fallback = scene.assets.meshes.get(scene.assets.fallback_mesh);
+        let drawn = &scene.renderer.prepared_meshes[&mesh.key()];
+        assert_eq!(drawn.indices.len(), fallback.unwrap().indices.len() as u64);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
+    )]
     fn transient_uploads_come_from_per_context_arenas_across_reuse() {
         if vulkano::VulkanLibrary::new().is_err() {
             eprintln!("skipping: no Vulkan driver present");

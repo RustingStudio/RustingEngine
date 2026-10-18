@@ -832,6 +832,19 @@ impl GameScene<'_> {
         true
     }
 
+    /// Frees a mesh from [`Self::create_mesh`], such as an emptied terrain
+    /// chunk's; the renderer drops its GPU copy on the next frame. Despawn
+    /// the objects that draw it first, or point them at another mesh: one
+    /// still drawing a removed mesh shows the fallback cube. Returns false
+    /// when the handle is unknown or already removed.
+    pub fn remove_mesh(
+        &mut self,
+        handle: crate::assets::Handle<crate::assets::MeshAsset>,
+    ) -> bool {
+        let mut assets = self.world.resource_mut::<AssetServer>();
+        assets.meshes.remove(handle).is_ok()
+    }
+
     /// Creates one visible object drawing `mesh` with `material`, under a
     /// unique object name. Panics when a live object has the name.
     pub fn spawn_mesh(
@@ -8264,6 +8277,10 @@ mod tests {
                 scene.edit_mesh(chunk, |mesh| mesh.indices.push(3));
             }));
         assert!(broken.is_err(), "an index past the vertices panics");
+        assert!(scene.remove_mesh(chunk));
+        let assets = scene.world.resource::<AssetServer>();
+        assert!(assets.meshes.get(chunk).is_none(), "the asset is gone");
+        assert!(!scene.remove_mesh(chunk), "a second removal is refused");
     }
 
     #[test]
