@@ -22,9 +22,9 @@ then reach only the host's world, and the game carries test-only wiring.
   "clients": 1,
   "ticks": 300,
   "steps": [
-    { "tick": 10, "key_down": "KeyW" },
-    { "tick": 10, "client": 0, "key_down": "KeyS" },
-    { "tick": 120, "client": 0, "expect": { "entity": "Block_3", "path": "/transform/position/1", "near": 2.0 } },
+    { "tick": 10, "key": "KeyW" },
+    { "tick": 10, "client": 0, "key": "KeyS" },
+    { "tick": 120, "client": 0, "expect": { "entity": "Block_3", "path": "/transform/position/1", "equals": 2.0, "tolerance": 0.5 } },
     { "tick": 120, "report": ["counter:players"] }
   ]
 }
@@ -74,6 +74,6 @@ results from several reports must be merged.
 
 ## Workaround until then
 
-Open `NetSession::loopback(n)` inside the game when a test flag or
-`--scene` asks for it, drive the clients' sessions from a game system, and
-check the host's world with ordinary `expect` and `report` steps.
+Open `NetSession::loopback(n)` inside the game when a counter, set by a
+scenario `set` step, asks for it, drive the clients' sessions from a game
+system, and check the host's world with ordinary `expect` and `report` steps.

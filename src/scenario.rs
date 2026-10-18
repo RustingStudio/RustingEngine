@@ -1674,7 +1674,8 @@ pub struct StepResult {
     pub step: usize,
     pub ok: bool,
     pub message: String,
-    /// The value a failed check saw.
+    /// The value a failed check saw, or the values a `log` or `report`
+    /// step read.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub actual: Value,
     /// For a passed `within` check: the first tick the check held, for
@@ -3997,6 +3998,31 @@ mod tests {
         assert!(message.contains(STALL_SECS_ENV), "{message}");
         assert!(stall_message(Duration::from_secs(60), 0)
             .contains("tick 0 never finished"));
+    }
+
+    #[test]
+    fn a_run_with_no_stall_limit_keeps_printing_progress() {
+        // RUSTING_TEST_STALL_SECS=0: never fails, still reports. The loop
+        // only ends here because the third notice unwinds out of it.
+        struct Stop;
+        let mut notices = 0;
+        let stopped =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                wait_for_stall(
+                    None,
+                    Duration::from_millis(5),
+                    Duration::from_millis(10),
+                    || 0,
+                    |_, _| {
+                        notices += 1;
+                        if notices == 3 {
+                            std::panic::resume_unwind(Box::new(Stop));
+                        }
+                    },
+                )
+            }));
+        assert!(stopped.is_err_and(|payload| payload.is::<Stop>()));
+        assert_eq!(notices, 3);
     }
     #[test]
     fn set_reaches_built_in_components() {

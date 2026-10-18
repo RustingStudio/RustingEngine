@@ -992,7 +992,8 @@ fn render_human(result: &CliResult) -> String {
             run["message"].as_str().unwrap_or("")
         ));
     }
-    // Scenario `log` steps and step warnings, one line each, pass or fail.
+    // Scenario `log` and `report` steps and step warnings, one line each,
+    // pass or fail.
     for step in result.data["scenario"]["steps"]
         .as_array()
         .into_iter()
@@ -1009,7 +1010,9 @@ fn render_human(result: &CliResult) -> String {
         let message = step["message"].as_str().unwrap_or("");
         if let Some(log) = message.strip_prefix("log: ") {
             lines.push(format!("tick {}: {log}", step["tick"]));
-        } else if message.contains("; warning: ") {
+        } else if message.starts_with("report: ")
+            || message.contains("; warning: ")
+        {
             lines.push(format!("tick {}: {message}", step["tick"]));
         }
     }
@@ -2015,10 +2018,20 @@ mod tests {
         failed.data = serde_json::json!({"scenario": {"steps": [
             {"tick": 3, "message": "log: Player /transform is [1, 2, 3]"},
             {"tick": 4, "message": "pressed jump"},
+            {"tick": 5, "message": "report: `counter:xp` is 5"},
         ]}});
         let text = render_human(&failed);
         assert!(text.starts_with("tick 3: Player /transform is [1, 2, 3]\n"));
+        assert!(
+            text.contains("tick 5: report: `counter:xp` is 5\n"),
+            "{text}"
+        );
         assert!(!text.contains("pressed jump"), "{text}");
+        let mut folder = CliResult::failure("SCENARIO_FAILED", "tick 9", None);
+        folder.data = serde_json::json!({"scenarios": [{"file": "a.json",
+            "logs": [{"tick": 2, "message": "report: `counter:xp` is 1"}]}]});
+        let text = render_human(&folder);
+        assert!(text.contains("tick 2: report: `counter:xp` is 1"), "{text}");
     }
 
     #[test]
