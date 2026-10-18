@@ -835,13 +835,21 @@ impl GameScene<'_> {
     /// Frees a mesh from [`Self::create_mesh`], such as an emptied terrain
     /// chunk's; the renderer drops its GPU copy on the next frame. Despawn
     /// the objects that draw it first, or point them at another mesh: one
-    /// still drawing a removed mesh shows the fallback cube. Returns false
-    /// when the handle is unknown or already removed.
+    /// still drawing a removed mesh shows the fallback cube. Returns false,
+    /// removing nothing, when the handle is unknown or already removed, or
+    /// names a built-in primitive or a mesh loaded from a file, which other
+    /// objects share.
     pub fn remove_mesh(
         &mut self,
         handle: crate::assets::Handle<crate::assets::MeshAsset>,
     ) -> bool {
         let mut assets = self.world.resource_mut::<AssetServer>();
+        if handle == assets.fallback_mesh
+            || assets.primitive_for_handle(handle).is_some()
+            || assets.meshes.path(handle).is_some()
+        {
+            return false;
+        }
         assets.meshes.remove(handle).is_ok()
     }
 
@@ -6018,22 +6026,41 @@ pub fn run_project_headless<P: Plugin>(
     plugin: P,
     ticks: u32,
 ) -> Result<(), Box<dyn Error>> {
-    let realtime = std::env::var_os(crate::project::REALTIME_ENV).is_some();
-    let (mut runtime, report, elapsed) =
-        simulate_timed(scene_path.into(), plugin, ticks, realtime)?;
+    run_headless(
+        scene_path.into(),
+        plugin,
+        ticks,
+        std::env::var_os(crate::project::REALTIME_ENV).is_some(),
+        std::env::var_os(crate::project::FINAL_SCENE_OUT_ENV)
+            .map(PathBuf::from),
+        std::env::var_os(crate::project::STATE_HASH_OUT_ENV).map(PathBuf::from),
+    )
+}
+
+/// [`run_project_headless`] with its environment variables already read.
+fn run_headless<P: Plugin>(
+    scene_path: PathBuf,
+    plugin: P,
+    ticks: u32,
+    realtime: bool,
+    final_scene_out: Option<PathBuf>,
+    state_hash_out: Option<PathBuf>,
+) -> Result<(), Box<dyn Error>> {
+    let (mut runtime, report, busy) =
+        simulate_timed(scene_path, plugin, ticks, realtime)?;
     eprintln!(
         "{} {:.3}",
         crate::project::TICK_TIME_MARKER,
-        elapsed.as_secs_f64() * 1000.0 / f64::from(ticks.max(1))
+        busy.as_secs_f64() * 1000.0 / f64::from(ticks.max(1))
     );
-    if let Some(path) = std::env::var_os(crate::project::FINAL_SCENE_OUT_ENV) {
+    if let Some(path) = final_scene_out {
         crate::runtime::save_scene_state(
             runtime.world_mut(),
             path,
             format!("after tick {ticks}"),
         )?;
     }
-    if let Some(path) = std::env::var_os(crate::project::STATE_HASH_OUT_ENV) {
+    if let Some(path) = state_hash_out {
         std::fs::write(path, serde_json::to_vec(&report)?)?;
     }
     Ok(())
@@ -6179,10 +6206,14 @@ fn simulate_timed<P: Plugin>(
     let delta = runtime.world().resource::<FrameTime>().fixed_delta;
     let mut hashes = Vec::with_capacity(ticks as usize);
     let start = Instant::now();
+    // Time spent waiting for a real-time tick is not time the ticks cost.
+    let mut slept = std::time::Duration::ZERO;
     for tick in 0..ticks {
         if realtime {
             let due = start + delta * tick;
-            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let before = Instant::now();
+            std::thread::sleep(due.saturating_duration_since(before));
+            slept += before.elapsed();
         }
         runtime.update(delta)?;
         // As the windowed loop does, so a press game code injects is
@@ -6202,7 +6233,7 @@ fn simulate_timed<P: Plugin>(
                 .and_then(|recorded| recorded.recent.back().copied()),
         );
     }
-    let elapsed = start.elapsed();
+    let elapsed = start.elapsed().saturating_sub(slept);
     let entities =
         crate::runtime::named_entity_state_hashes(runtime.world_mut());
     let report = crate::runtime::StateHashReport {
@@ -7348,11 +7379,22 @@ mod tests {
             tick: None,
             components: None,
         };
-        let (runtime, _, elapsed) =
-            simulate_timed(cooked, plugin, 6, true).unwrap();
+        let started = Instant::now();
+        let (runtime, _, busy) =
+            simulate_timed(cooked.clone(), plugin, 6, true).unwrap();
+        let elapsed = started.elapsed();
         let delta = runtime.world().resource::<FrameTime>().fixed_delta;
         // Tick 5 starts no sooner than five fixed steps after tick 0.
         assert!(elapsed >= delta * 5, "{elapsed:?} < 5 x {delta:?}");
+        // The tick time leaves out the waits, so it is not one fixed step.
+        assert!(busy < delta * 5, "{busy:?} counts the waits");
+        // The run that reads RUSTING_REALTIME and the end-state path paces
+        // its ticks too and saves where it is told.
+        let out = directory.join("clients/one.rscene");
+        let started = Instant::now();
+        run_headless(cooked, plugin, 3, true, Some(out.clone()), None).unwrap();
+        assert!(started.elapsed() >= delta * 2);
+        assert!(out.is_file(), "the end state goes to the given path");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -8387,6 +8429,10 @@ mod tests {
         let assets = scene.world.resource::<AssetServer>();
         assert!(assets.meshes.get(chunk).is_none(), "the asset is gone");
         assert!(!scene.remove_mesh(chunk), "a second removal is refused");
+        let cube = scene.world.resource::<AssetServer>().fallback_mesh;
+        assert!(!scene.remove_mesh(cube), "a built-in mesh is refused");
+        let assets = scene.world.resource::<AssetServer>();
+        assert!(assets.meshes.get(cube).is_some(), "the cube stays");
     }
 
     #[test]

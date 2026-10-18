@@ -136,7 +136,9 @@ time: `scene.create_mesh(road.asset())` returns a handle, and
 that draws it. `scene.edit_mesh(handle, |mesh| ...)` changes the mesh in
 place, and every object that draws it shows the change on the next frame.
 `scene.remove_mesh(handle)` frees it once its objects are despawned; an
-object still drawing a removed mesh shows the fallback cube.
+object still drawing a removed mesh shows the fallback cube. It frees only
+meshes game code made, and returns false for a built-in primitive or a mesh
+loaded from a file.
 A vertex's `color` multiplies the material's base color;
 `rusting docs show api/MeshAsset` lists the fields. A `TriangleMesh` collider
 on the same entity collides with the exact surface (for fixed geometry); a

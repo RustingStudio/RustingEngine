@@ -5706,16 +5706,14 @@ fn run_game_project_once(root: &Path, options: RunOptions) -> CliResult {
         game.env("RUSTING_SCENE_PATH", scene);
     }
     let final_scene = final_scene_path(&root, options.out.as_deref());
-    if let Some(ticks) = options.headless_ticks {
+    if options.headless_ticks.is_some() && options.out.is_none() {
         let _ = std::fs::remove_file(&final_scene);
-        if let Some(parent) = final_scene.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        game.env(crate::project::HEADLESS_TICKS_ENV, ticks.to_string())
-            .env(crate::project::FINAL_SCENE_OUT_ENV, &final_scene);
-        if options.realtime {
-            game.env(crate::project::REALTIME_ENV, "1");
-        }
+    }
+    // A caller's --out file stays until the game saves over it, so a crash
+    // keeps its old contents; a newer copy marks a saved end state.
+    let old_final_scene = modified_time(&final_scene);
+    if let Some(ticks) = options.headless_ticks {
+        game.envs(headless_env(ticks, &final_scene, options.realtime));
     }
     if options.server {
         game.env(crate::project::SERVER_ENV, "1");
@@ -5876,7 +5874,11 @@ fn run_game_project_once(root: &Path, options: RunOptions) -> CliResult {
             result.data = data;
             break 'result result;
         }
-        if final_scene.is_file() && options.headless_ticks.is_some() {
+        if options.headless_ticks.is_some()
+            && modified_time(&final_scene).is_some_and(|time| {
+                old_final_scene.is_none_or(|old| time != old)
+            })
+        {
             data["final_scene"] = json!(final_scene);
         }
         if run.success || run.timed_out {
@@ -5906,6 +5908,29 @@ fn final_scene_path(root: &Path, out: Option<&Path>) -> PathBuf {
         Some(out) => std::path::absolute(out).unwrap_or(out.to_path_buf()),
         None => root.join("build/final.rscene"),
     }
+}
+
+/// The variables that make the game run `ticks` ticks headless, save its
+/// end state to `final_scene` and, with `realtime`, pace the ticks.
+fn headless_env(
+    ticks: u32,
+    final_scene: &Path,
+    realtime: bool,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    let mut env = vec![
+        (crate::project::HEADLESS_TICKS_ENV, ticks.to_string().into()),
+        (crate::project::FINAL_SCENE_OUT_ENV, final_scene.into()),
+    ];
+    if realtime {
+        env.push((crate::project::REALTIME_ENV, "1".into()));
+    }
+    env
+}
+
+fn modified_time(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
 }
 
 /// Cooks the main scene and builds the game. Returns the project folder,
@@ -7508,6 +7533,27 @@ mod hint_tests {
         );
         let relative = final_scene_path(root, Some(Path::new("a.rscene")));
         assert_eq!(relative, std::env::current_dir().unwrap().join("a.rscene"));
+    }
+
+    #[test]
+    fn a_ticks_run_tells_the_game_where_to_save_and_whether_to_pace() {
+        let out = Path::new("/tmp/a.rscene");
+        let env = headless_env(5, out, true);
+        let value = |key: &str| {
+            env.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(value(crate::project::HEADLESS_TICKS_ENV), Some("5".into()));
+        assert_eq!(
+            value(crate::project::FINAL_SCENE_OUT_ENV),
+            Some(out.into())
+        );
+        assert_eq!(value(crate::project::REALTIME_ENV), Some("1".into()));
+        let env = headless_env(5, out, false);
+        assert!(env
+            .iter()
+            .all(|(name, _)| *name != crate::project::REALTIME_ENV));
     }
 
     #[test]
