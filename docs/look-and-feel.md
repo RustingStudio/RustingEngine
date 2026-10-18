@@ -191,6 +191,12 @@ With a sun that casts shadows, `light_shafts` on `rusting.fog` (0..1) keeps
 the glow toward the sun dark where shadow casters block it, so beams show
 between trees and through windows. Set `sun_scatter` above 0 for the glow.
 
+The fog's `color` is light the fog sends out, not lit by the scene. A
+bright color over a dark scene (dusk, night) turns everything grey. For a
+day/night cycle set `ambient_tint` to 1: the color is then multiplied by the
+ambient light plus the sun, so the fog dims with them and `color` acts as
+its tint.
+
 A `rusting.fog_volume` fills a box around its object with uniform fog that
 the camera sees from outside too: mist in a valley, smoke in one room. The
 box turns and scales with the object; up to eight are drawn:

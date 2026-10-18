@@ -665,7 +665,7 @@ struct ShadowUpload {
     /// Cluster near plane in x and `ln(far / near)` in y.
     cluster_depth: [f32; 4],
     /// x is how much shadows block the fog's glow toward the sun; y counts
-    /// the fog volumes.
+    /// the fog volumes; z is the fog's ambient tint.
     fog_shafts: [f32; 4],
     /// World-to-box matrix of each fog volume; the box spans -1..1.
     fog_volumes: [[[f32; 4]; 4]; MAX_FOG_VOLUMES],
@@ -3886,7 +3886,7 @@ impl SceneRenderer {
                 fog_shafts: [
                     fog.map_or(0.0, |fog| fog.light_shafts.clamp(0.0, 1.0)),
                     fog_volumes.len() as f32,
-                    0.0,
+                    fog.map_or(0.0, |fog| fog.ambient_tint.clamp(0.0, 1.0)),
                     0.0,
                 ],
                 fog_volumes: std::array::from_fn(|index| {
@@ -14501,6 +14501,27 @@ mod tests {
         scene.render_world.fog = Some(fog);
         let [r, g, b] = render_pixel(&mut scene, center);
         assert!(r > 150 && g < 50 && b < 50, "dense fog: {r} {g} {b}");
+        // In dim light the fog keeps its color, unless tinted by the light.
+        scene.render_world.ambient_light = Some(crate::runtime::AmbientLight {
+            color: [1.0; 3],
+            intensity: 0.05,
+        });
+        scene.render_world.lights_revision += 1;
+        let [plain, ..] = render_pixel(&mut scene, center);
+        scene.render_world.fog = Some(crate::runtime::Fog {
+            ambient_tint: 1.0,
+            ..fog
+        });
+        let [tinted, ..] = render_pixel(&mut scene, center);
+        assert!(
+            plain > 150 && tinted < plain / 2,
+            "dim light: plain {plain}, tinted {tinted}"
+        );
+        scene.render_world.ambient_light = Some(crate::runtime::AmbientLight {
+            color: [1.0; 3],
+            intensity: 1.0,
+        });
+        scene.render_world.lights_revision += 1;
         // Fog far below the surface has thinned out to nothing.
         scene.render_world.fog = Some(crate::runtime::Fog {
             height: -10.0,

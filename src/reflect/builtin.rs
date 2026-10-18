@@ -1341,7 +1341,8 @@ crate::reflect! {
     struct Fog {
         color: [f32; 3] {
             unit: "linear RGB", min: 0.0, max: 1.0, color: true,
-            doc: "color that distant objects fade into",
+            doc: "light the fog sends toward the eye, which distant objects \
+                  fade into; not lit by the scene unless ambient_tint > 0",
         },
         density: f32 {
             unit: "1/m", min: 0.0, max: 1.0,
@@ -1367,6 +1368,11 @@ crate::reflect! {
         light_shafts: f32 {
             unit: "factor", min: 0.0, max: 1.0,
             doc: "how much shadows block the glow toward the sun: light shafts",
+        },
+        ambient_tint: f32 {
+            unit: "factor", min: 0.0, max: 1.0,
+            doc: "how much color is multiplied by the ambient light plus the \
+                  sun, so the fog dims with a day/night cycle",
         },
     }
 }
