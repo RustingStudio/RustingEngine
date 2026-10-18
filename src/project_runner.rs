@@ -1687,7 +1687,8 @@ impl GameScene<'_> {
         self.world.get::<crate::runtime::ObjectState>(entity)
     }
 
-    /// The run's seed: a scenario's `seed`, `rusting run --seed`, or 0.
+    /// The run's seed: a scenario's `seed`, `rusting run --seed`, the
+    /// `seed` in `project.json`, or 0, in that order.
     /// Use it for things that must not change with the tick, such as a
     /// level layout generated once.
     #[must_use]
@@ -4647,12 +4648,7 @@ fn load_project_runtime<P: Plugin>(
     runtime.add_plugin(HybridPhysicsPlugin)?;
     runtime.add_plugin(RenderExtractPlugin)?;
     runtime.add_plugin(plugin)?;
-    let folder = scene_path
-        .ancestors()
-        .skip(1)
-        .find(|folder| folder.join("project.json").is_file())
-        .or_else(|| scene_path.parent())
-        .unwrap_or(Path::new("."));
+    let folder = project_folder(scene_path);
     match load_scene(runtime.world_mut(), scene_path, SceneLoadMode::Replace) {
         // A `rusting` CLI built from another engine version cooks a layout
         // this game cannot read. When the source scene is there (a dev
@@ -4691,32 +4687,49 @@ fn load_project_runtime<P: Plugin>(
     request_project_window(runtime.world_mut(), folder);
     apply_ui_theme(runtime.world_mut(), folder)?;
     runtime.insert_resource(ProjectFolder(folder.to_path_buf()));
-    apply_seed(
-        runtime.world_mut(),
-        std::env::var_os(crate::project::SEED_ENV),
-    )?;
+    if let Some(seed) =
+        run_seed(folder, std::env::var_os(crate::project::SEED_ENV))?
+    {
+        runtime.insert_resource(crate::runtime::RandomSeed(seed));
+    }
     crate::runtime::check_determinism(runtime.world_mut())?;
     Ok(runtime)
 }
 
-/// Starts the game's random streams from `seed`, the value of
-/// [`crate::project::SEED_ENV`], when it is set.
-fn apply_seed(
-    world: &mut World,
-    seed: Option<std::ffi::OsString>,
-) -> Result<(), String> {
-    let Some(seed) = seed else {
-        return Ok(());
-    };
-    let seed =
-        seed.to_str()
+/// The folder holding the game's `project.json` above `scene_path`, or
+/// the scene's own folder when there is none.
+fn project_folder(scene_path: &Path) -> &Path {
+    scene_path
+        .ancestors()
+        .skip(1)
+        .find(|folder| folder.join("project.json").is_file())
+        .or_else(|| scene_path.parent())
+        .unwrap_or(Path::new("."))
+}
+
+/// The seed a run starts its random streams from: `env`, the value of
+/// [`crate::project::SEED_ENV`] (`rusting run --seed`), else the `seed` in
+/// `folder`'s `project.json`; `None` keeps the default of 0. A scenario's
+/// own `seed` and a replay's recorded one replace it later.
+fn run_seed(
+    folder: &Path,
+    env: Option<std::ffi::OsString>,
+) -> Result<Option<u64>, String> {
+    if let Some(seed) = env {
+        return seed
+            .to_str()
             .and_then(|seed| seed.parse().ok())
+            .map(Some)
             .ok_or(format!(
                 "{} must be a whole number",
                 crate::project::SEED_ENV
-            ))?;
-    world.insert_resource(crate::runtime::RandomSeed(seed));
-    Ok(())
+            ));
+    }
+    let project = std::fs::read(folder.join("project.json")).ok();
+    let project = project.and_then(|bytes| {
+        serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+    });
+    Ok(project.and_then(|project| project["seed"].as_u64()))
 }
 
 /// Asks for the `window` size in the folder's `project.json`, if any. The
@@ -6201,14 +6214,27 @@ pub fn run_project_scenario<P: Plugin>(
     scenario_path: PathBuf,
     report_path: Option<PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut scenario: crate::scenario::Scenario =
-        serde_json::from_str(&std::fs::read_to_string(&scenario_path)?)?;
+    let scene_path = scene_path.into();
+    let text = std::fs::read_to_string(&scenario_path)?;
+    let mut scenario: crate::scenario::Scenario = serde_json::from_str(&text)?;
+    // A scenario without its own `seed` runs with the run's seed.
+    if serde_json::from_str::<serde_json::Value>(&text)?
+        .get("seed")
+        .is_none()
+    {
+        let folder = project_folder(&scene_path);
+        if let Some(seed) =
+            run_seed(folder, std::env::var_os(crate::project::SEED_ENV))?
+        {
+            scenario.seed = seed;
+        }
+    }
     scenario.update_golden =
         std::env::var_os(crate::scenario::UPDATE_GOLDEN_ENV).is_some();
     scenario.keep_going |=
         std::env::var_os(crate::scenario::KEEP_GOING_ENV).is_some();
     start_stall_watchdog(&scenario, report_path.clone());
-    let mut runtime = load_project_runtime(&scene_path.into(), plugin)?;
+    let mut runtime = load_project_runtime(&scene_path, plugin)?;
     let base = scenario_path.parent().unwrap_or(Path::new("."));
     let report = crate::scenario::run_scenario(&mut runtime, &scenario, base);
     let text = serde_json::to_string_pretty(&report)?;
@@ -8167,15 +8193,61 @@ mod tests {
     }
 
     #[test]
-    fn a_run_seed_sets_the_random_seed() {
-        let mut world = World::new();
-        world.insert_resource(crate::runtime::RandomSeed(0));
-        super::apply_seed(&mut world, None).unwrap();
-        assert_eq!(world.resource::<crate::runtime::RandomSeed>().0, 0);
-        super::apply_seed(&mut world, Some("42".into())).unwrap();
-        assert_eq!(world.resource::<crate::runtime::RandomSeed>().0, 42);
-        let error = super::apply_seed(&mut world, Some("x".into()));
+    fn a_run_seed_comes_from_the_flag_then_project_json() {
+        let folder = std::env::temp_dir()
+            .join(format!("rusting-seed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(super::run_seed(&folder, None), Ok(None));
+        std::fs::write(folder.join("project.json"), r#"{"seed": 7}"#).unwrap();
+        assert_eq!(super::run_seed(&folder, None), Ok(Some(7)));
+        let flag = super::run_seed(&folder, Some("42".into()));
+        assert_eq!(flag, Ok(Some(42)), "--seed wins over project.json");
+        let error = super::run_seed(&folder, Some("x".into()));
         assert!(error.unwrap_err().contains("RUSTING_SEED"));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_scenario_without_a_seed_takes_the_project_seed() {
+        let directory = std::env::temp_dir()
+            .join(format!("rusting-scenario-seed-{}", uuid::Uuid::new_v4()));
+        let cooked = directory.join("build/main.rscene.bin");
+        std::fs::create_dir_all(directory.join("build")).unwrap();
+        std::fs::write(directory.join("project.json"), r#"{"seed": 9}"#)
+            .unwrap();
+        let source = directory.join("main.rscene");
+        let mut editor = App::new();
+        editor.add_plugin(AssetPlugin).unwrap();
+        crate::runtime::save_scene(editor.world_mut(), &source, "main")
+            .unwrap();
+        crate::runtime::cook_scene(&source, &cooked).unwrap();
+        fn idle(_: &mut GameScene<'_>, _: &FrameTime) {}
+        let seed_of = |scenario: serde_json::Value| {
+            let file = directory.join("seed.json");
+            let report = directory.join("report.json");
+            std::fs::write(&file, scenario.to_string()).unwrap();
+            run_project_scenario(
+                &cooked,
+                SimpleGamePlugin {
+                    update: idle,
+                    tick: None,
+                    components: None,
+                },
+                file,
+                Some(report.clone()),
+            )
+            .unwrap();
+            let report: crate::scenario::ScenarioReport =
+                serde_json::from_slice(&std::fs::read(report).unwrap())
+                    .unwrap();
+            report.seed
+        };
+        let scenario = serde_json::json!({"name": "seed", "ticks": 1});
+        assert_eq!(seed_of(scenario.clone()), 9);
+        let mut own = scenario;
+        own["seed"] = serde_json::json!(0);
+        assert_eq!(seed_of(own), 0, "the scenario's own seed wins");
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

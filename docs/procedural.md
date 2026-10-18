@@ -14,8 +14,8 @@ shows one, with its value range.
 ## Random streams
 
 A `RandomStream` draws a sequence of values from one seed. Take the seed
-from the run's `RandomSeed`, so `rusting run --seed N` and scenario seeds
-change the level too:
+from the run's `RandomSeed`, so `rusting run --seed N`, scenario seeds and
+`"seed": N` in `project.json` (the default for both) change the level too:
 
 ```rust
 use rusting_engine::procgen::RandomStream;

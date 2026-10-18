@@ -84,8 +84,9 @@ pub const FINAL_SCENE_OUT_ENV: &str = "RUSTING_FINAL_SCENE_OUT";
 pub const REPLAY_OUT_ENV: &str = "RUSTING_REPLAY_OUT";
 
 /// Environment variable with the [`crate::runtime::RandomSeed`] a game run
-/// starts with, from `rusting run --seed`. A scenario's `seed` and a
-/// replay's recorded seed still win.
+/// starts with, from `rusting run --seed`. It wins over the `seed` in
+/// `project.json`; a scenario's `seed` and a replay's recorded seed still
+/// win over it.
 pub const SEED_ENV: &str = "RUSTING_SEED";
 
 /// Milliseconds after which a windowed game closes itself as if its window
@@ -326,6 +327,11 @@ pub struct ProjectManifest {
     /// cooked scene.
     #[serde(default, skip_serializing_if = "is_default")]
     pub determinism: crate::runtime::DeterminismMode,
+    /// Seed the game's random streams start from when nothing more
+    /// specific sets one: a scenario's `seed` and `rusting run --seed` win,
+    /// and `None` means 0. See [`crate::runtime::RandomSeed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     /// Window size in pixels, `[width, height]`, asked for when the game
     /// opens from the project folder; `None` keeps the default window.
     /// Game code can still change it with `GameScene::set_window_size`.
@@ -1124,6 +1130,7 @@ fn write_project_template(
         generators: std::collections::BTreeMap::new(),
         scene_generators: std::collections::BTreeMap::new(),
         determinism: Default::default(),
+        seed: None,
         window: None,
         ui_base_size: None,
         window_title: None,

@@ -361,8 +361,9 @@ The engine meets `Local` today and does not meet `CrossPlatform` yet:
   frame that carries two ticks over.
 - Randomness: simulation code draws every random value with
   `RandomSeed::value(tick, RandomSeed::stream(subsystem, key))` (or
-  `unit`). The seed is 0, `rusting run --seed N`, or the scenario's
-  `seed`; a replay restores the recorded one. The tick is the fixed tick
+  `unit`). The seed is the scenario's `seed`, else `rusting run --seed N`
+  (or `rusting test --seed N`), else `"seed": N` in `project.json`, else
+  0; a replay restores the recorded one. The tick is the fixed tick
   being simulated, and the subsystem name keeps streams apart.
   Bursts use `"bursts"` keyed by the emitter's `SceneId`, or by its entity
   when it has none. Simulation code never reads a global or thread-local
