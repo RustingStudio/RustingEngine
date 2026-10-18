@@ -298,6 +298,12 @@ for event in session.poll() {
 }
 ```
 
+  `allow` reads the wall clock, so its answers change from run to run.
+  A host on the fixed tick should call `limit.allow_at(from, tick,
+  scene.dt())` instead: it times the buckets by the tick number, so a
+  scenario that floods the host refuses the same messages every run.
+  Use one of the two per limiter.
+
 ## Remote procedure calls
 
 `net::rpc::Rpcs` calls a named method on a scene object across the

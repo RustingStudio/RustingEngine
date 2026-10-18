@@ -9,32 +9,58 @@ use std::time::{Duration, Instant};
 /// A token bucket per peer: each peer may send `burst` messages at once,
 /// then `per_second` on average. Ask it before handling a client message
 /// and drop (or count against the sender) the ones it refuses.
+///
+/// [`RateLimit::allow_at`] times the buckets by the fixed tick, so the same
+/// messages on the same ticks get the same answers on every run;
+/// [`RateLimit::allow`] times them by the wall clock. Use one of the two
+/// per limiter.
 #[derive(Clone, Debug)]
 pub struct RateLimit {
     per_second: f64,
     burst: f64,
-    buckets: BTreeMap<PeerId, (f64, Instant)>,
+    /// Tokens left and the time they were counted at, in seconds.
+    buckets: BTreeMap<PeerId, (f64, f64)>,
+    /// What [`RateLimit::allow`] counts its seconds from: the first
+    /// `Instant` it saw.
+    epoch: Option<Instant>,
 }
 
 impl RateLimit {
+    /// A limit of `per_second` messages a second per peer, `burst` at once.
     pub fn new(per_second: f64, burst: u32) -> Self {
         Self {
             per_second,
             burst: f64::from(burst),
             buckets: BTreeMap::new(),
+            epoch: None,
         }
     }
 
     /// Takes one message from `peer` at `now`; `false` when it is over its
     /// rate.
     pub fn allow(&mut self, peer: PeerId, now: Instant) -> bool {
-        self.take(peer, 1.0, now)
+        let seconds = self.seconds(now);
+        self.take(peer, 1.0, seconds)
     }
 
-    fn take(&mut self, peer: PeerId, cost: f64, now: Instant) -> bool {
+    /// Takes one message from `peer` on fixed tick `tick`, ticks being `dt`
+    /// apart (`scene.dt()`); `false` when it is over its rate. Unlike
+    /// [`RateLimit::allow`] it reads no clock, so a server that floods it
+    /// in a scenario refuses the same messages every run.
+    pub fn allow_at(&mut self, peer: PeerId, tick: u64, dt: Duration) -> bool {
+        self.take(peer, 1.0, tick as f64 * dt.as_secs_f64())
+    }
+
+    /// Seconds from the first `Instant` seen to `now`.
+    fn seconds(&mut self, now: Instant) -> f64 {
+        let epoch = *self.epoch.get_or_insert(now);
+        now.saturating_duration_since(epoch).as_secs_f64()
+    }
+
+    fn take(&mut self, peer: PeerId, cost: f64, now: f64) -> bool {
         let (tokens, last) =
             self.buckets.entry(peer).or_insert((self.burst, now));
-        let earned = now.saturating_duration_since(*last).as_secs_f64();
+        let earned = (now - *last).max(0.0);
         *tokens = (*tokens + earned * self.per_second).min(self.burst);
         *last = now;
         if *tokens >= cost {
@@ -75,6 +101,7 @@ pub struct Bandwidth {
 }
 
 impl Bandwidth {
+    /// A budget of `bytes_per_second` per client, `burst` bytes at once.
     pub fn new(bytes_per_second: f64, burst: u32) -> Self {
         Self {
             cap: RateLimit::new(bytes_per_second, burst),
@@ -96,7 +123,8 @@ impl Bandwidth {
         if size > self.cap.burst {
             return Err(invalid("message is bigger than the bandwidth burst"));
         }
-        let allowed = self.cap.take(to, size, now);
+        let seconds = self.cap.seconds(now);
+        let allowed = self.cap.take(to, size, seconds);
         if allowed {
             session.send_unreliable(to, bytes)?;
         }
@@ -150,6 +178,36 @@ mod tests {
         assert_eq!(allowed(&mut limit, 1, much_later), 3);
         limit.forget(1);
         assert_eq!(allowed(&mut limit, 1, much_later), 3);
+    }
+
+    #[test]
+    fn a_tick_timed_limit_gives_the_same_answers_every_run() {
+        let dt = Duration::from_secs_f64(1.0 / 60.0);
+        // A client sending three messages every tick against 30 a second,
+        // bursts of 10: the answers depend only on the ticks.
+        let flood = || {
+            let mut limit = RateLimit::new(30.0, 10);
+            (1..=120u64)
+                .flat_map(|tick| (0..3).map(move |_| tick))
+                .map(|tick| limit.allow_at(7, tick, dt))
+                .collect::<Vec<_>>()
+        };
+        let answers = flood();
+        assert_eq!(answers, flood(), "the same run gives the same answers");
+        // The burst, then one every other tick for the 119 ticks after.
+        let allowed = answers.iter().filter(|ok| **ok).count();
+        assert!((69..=70).contains(&allowed), "{allowed}");
+        assert!(answers[..11].iter().all(|ok| *ok), "burst and refill");
+        assert!(!answers[11]);
+
+        let mut limit = RateLimit::new(10.0, 3);
+        let allowed = |limit: &mut RateLimit, peer, tick| {
+            (0..5).filter(|_| limit.allow_at(peer, tick, dt)).count()
+        };
+        assert_eq!(allowed(&mut limit, 1, 0), 3);
+        assert_eq!(allowed(&mut limit, 2, 0), 3); // its own bucket
+        assert_eq!(allowed(&mut limit, 1, 12), 2, "0.2 s later");
+        assert_eq!(allowed(&mut limit, 1, 6000), 3, "refills to the burst");
     }
 
     #[test]
