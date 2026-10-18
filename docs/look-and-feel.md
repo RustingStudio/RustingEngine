@@ -47,6 +47,18 @@ Do this after the game works and before calling it done.
   such as water. Pair it with `scene.set_hard_shadows(true)` (or Hard
   shadows in the editor's project settings) for crisp one-tap shadow
   edges.
+- **Leaves, plants and water from below.** Back faces are culled, so a
+  single quad vanishes from behind. Set `double_sided: true` on its
+  material to draw both sides: back faces are lit as if they faced the
+  viewer and cast shadows too. It works with every `alpha_mode`, so a
+  masked plant quad or a blended water surface shows from both sides; a
+  blended mesh draws its back faces first, so a closed glass shape shows
+  its near side over its far side. glTF's `doubleSided` sets it on import.
+  Blender exports `doubleSided: true` for every material whose Backface
+  Culling is off, its default, so imported models draw both sides at about
+  twice the triangle cost in the shadow and depth passes. Turn on Backface
+  Culling in Blender, or set `double_sided: false` on the imported
+  material, for closed meshes that never show their inside.
 - **Vertex colors.** Each `MeshVertex` has a linear RGBA `color`
   (white by default) that multiplies the material's base color, so a
   generated mesh can fade from shallow to deep water without a gradient
@@ -190,6 +202,13 @@ feeds look like old tape and the room stays clean:
 With a sun that casts shadows, `light_shafts` on `rusting.fog` (0..1) keeps
 the glow toward the sun dark where shadow casters block it, so beams show
 between trees and through windows. Set `sun_scatter` above 0 for the glow.
+
+The fog's `color` is light the fog sends out, not lit by the scene. A
+bright color over a dark scene (dusk, night) turns everything grey. For a
+day/night cycle set `ambient_tint` to 1: the color is then multiplied by the
+light level ground gets: the ambient light plus each directional light
+(the sun, the moon) weighted by its height in the sky. The fog then dims as
+the sun sets and at night, and `color` acts as its tint.
 
 A `rusting.fog_volume` fills a box around its object with uniform fog that
 the camera sees from outside too: mist in a valley, smoke in one room. The

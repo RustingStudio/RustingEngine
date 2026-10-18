@@ -692,7 +692,8 @@ const ENTITY_SECTIONS: &[Section] = &[
                 "base_color_texture": null, "normal_texture": null,
                 "metallic_roughness_texture": null, "occlusion_texture": null,
                 "emissive_texture": null,
-                "sway": {"amplitude": 0.0, "frequency": 0.0, "height": 0.0}
+                "sway": {"amplitude": 0.0, "frequency": 0.0, "height": 0.0},
+                "double_sided": false
             }},
             "cast_shadows": true, "receive_shadows": true
         }),
@@ -711,6 +712,7 @@ const ENTITY_SECTIONS: &[Section] = &[
             field("/material/Inline/uv_scale", "", "[u, v]", "optional, default [1, 1]; texture repeats per face, [8, 4] tiles a long floor"),
             field("/material/Inline/uv_offset", "", "[u, v]", "optional, default [0, 0]; texture shift in whole-texture units"),
             field("/material/Inline/flat_shading", "", "", "optional, default false; light each triangle with its face normal for a faceted low-poly look"),
+            field("/material/Inline/double_sided", "", "", "optional, default false; draw back faces too, lit as if they faced the viewer, and cast shadows from both sides: one quad for a leaf or plant, water seen from below"),
             field("/material/Inline/base_color_texture", "path relative to the scene file", "", "a plain string such as \"../assets/textures/crate.png\", not {\"$asset\": ...}; null for none; same for the other texture slots"),
             field("/material/Inline/normal_texture", "path relative to the scene file", "", ""),
             field("/material/Inline/metallic_roughness_texture", "path relative to the scene file", "", "glTF layout: roughness in G, metallic in B"),
@@ -936,9 +938,9 @@ const COMPONENT_SECTIONS: &[ComponentSection] = &[
     },
     ComponentSection {
         key: "rusting.fog",
-        summary: "Exponential height fog: the scene fades into color with distance, thinning above height by height_falloff per metre. Brighter toward the sun by sun_scatter; sky_affect fades the background too. light_shafts lets the sun's shadow map darken that glow, showing shafts behind shadow casters. The first one found is used; one on an object with rusting.post_volume applies only in that area.",
+        summary: "Exponential height fog: the scene fades into color with distance, thinning above height by height_falloff per metre. Brighter toward the sun by sun_scatter; sky_affect fades the background too. light_shafts lets the sun's shadow map darken that glow, showing shafts behind shadow casters. color is light the fog sends out, not lit by the scene: with ambient_tint 1 it is multiplied by the light level ground gets (ambient light plus the sun weighted by its height in the sky), so the fog dims at dusk and night with no changes. The first one found is used; one on an object with rusting.post_volume applies only in that area.",
         gpu: "a few instructions per pixel, plus one full-screen sky pass when sky_affect > 0; light_shafts > 0 adds 16 shadow-map taps per fogged pixel",
-        example: || json!({"color": [0.55, 0.65, 0.75], "density": 0.02, "height": 0.0, "height_falloff": 0.1, "sun_scatter": 0.3, "sky_affect": 1.0, "light_shafts": 0.0}),
+        example: || json!({"color": [0.55, 0.65, 0.75], "density": 0.02, "height": 0.0, "height_falloff": 0.1, "sun_scatter": 0.3, "sky_affect": 1.0, "light_shafts": 0.0, "ambient_tint": 0.0}),
     },
     ComponentSection {
         key: "rusting.procedural_sky",

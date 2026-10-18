@@ -1307,6 +1307,7 @@ fn default_scene(name: &str) -> SceneDocument {
                         occlusion_texture: None,
                         emissive_texture: None,
                         sway: Default::default(),
+                        double_sided: false,
                     }),
                     cast_shadows: true,
                     receive_shadows: true,

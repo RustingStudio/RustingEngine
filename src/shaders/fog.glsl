@@ -106,17 +106,31 @@ vec4 fog_over(vec4 front, vec4 back) {
 
 // Light the fog sends toward the eye along `direction`: its color, plus the
 // sun (the shadowed directional light, else the first one) near its disc,
-// times `sunlit`, the share of the ray the sun reaches.
+// times `sunlit`, the share of the ray the sun reaches. The ambient tint
+// (`fog_shafts.z`) scales the color by the light a level surface gets: the
+// ambient from above plus every directional light, by its height in the sky.
 vec3 fog_inscatter(vec3 direction, float sunlit) {
     vec3 color = shadow.fog.rgb;
+    if (shadow.fog_shafts.z > 0.0) {
+        vec3 light = camera.ambient.rgb;
+        for (uint i = 0u; i < camera.light_info.w; i++) {
+            light += lights.data[i].color_intensity.rgb
+                * lights.data[i].color_intensity.w
+                * max(-normalize(lights.data[i].direction_range.xyz).y, 0.0);
+        }
+        color *= mix(vec3(1.0), light, shadow.fog_shafts.z);
+    }
     uint sun = camera.light_info.y > 0u ? camera.light_info.y - 1u : 0u;
-    if (shadow.fog_shape.z > 0.0 && sun < camera.light_info.x
-        && lights.data[sun].position_kind.w < 0.5) {
-        Light light = lights.data[sun];
-        float toward = max(
-            dot(direction, -normalize(light.direction_range.xyz)), 0.0);
-        color += light.color_intensity.rgb * light.color_intensity.w
-            * shadow.fog_shape.z * pow(toward, 8.0) * sunlit;
+    bool has_sun = sun < camera.light_info.x
+        && lights.data[sun].position_kind.w < 0.5;
+    vec3 sun_light = has_sun
+        ? lights.data[sun].color_intensity.rgb
+            * lights.data[sun].color_intensity.w
+        : vec3(0.0);
+    if (shadow.fog_shape.z > 0.0 && has_sun) {
+        float toward = max(dot(direction,
+            -normalize(lights.data[sun].direction_range.xyz)), 0.0);
+        color += sun_light * shadow.fog_shape.z * pow(toward, 8.0) * sunlit;
     }
     return color;
 }

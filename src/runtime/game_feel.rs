@@ -1568,7 +1568,10 @@ pub fn lean_matrix(base: [f32; 3], lean: [f32; 2]) -> nalgebra::Matrix4<f32> {
 #[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Fog {
-    /// Linear RGB color that distant objects fade into.
+    /// Linear RGB light the fog sends toward the eye; distant objects fade
+    /// into it. It does not follow the scene's lights unless
+    /// `ambient_tint` is above 0, so at 0 a bright color outshines a dark
+    /// scene (dusk, night).
     pub color: [f32; 3],
     /// Extinction per metre at `height`. 0.01 hides things about 300 m away.
     pub density: f32,
@@ -1584,6 +1587,13 @@ pub struct Fog {
     /// fog behind shadow-casting objects stays dark, showing light shafts.
     /// Needs the sun to cast shadows.
     pub light_shafts: f32,
+    /// How much `color` is multiplied by the light reaching the fog, 0 to
+    /// 1: the light level ground gets, the ambient from above (ambient light
+    /// plus sky light) plus each directional light times the sine of its
+    /// height in the sky. At 1 the fog dims with the scene, so a low sun or
+    /// a day/night cycle needs no fog changes; `color` then acts as the
+    /// fog's tint.
+    pub ambient_tint: f32,
 }
 
 impl Default for Fog {
@@ -1596,6 +1606,7 @@ impl Default for Fog {
             sun_scatter: 0.3,
             sky_affect: 1.0,
             light_shafts: 0.0,
+            ambient_tint: 0.0,
         }
     }
 }
@@ -1613,6 +1624,7 @@ impl Fog {
             sun_scatter: mix(self.sun_scatter, other.sun_scatter),
             sky_affect: mix(self.sky_affect, other.sky_affect),
             light_shafts: mix(self.light_shafts, other.light_shafts),
+            ambient_tint: mix(self.ambient_tint, other.ambient_tint),
         }
     }
 }

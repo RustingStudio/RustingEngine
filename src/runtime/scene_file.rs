@@ -32,7 +32,7 @@ use super::{
 use crate::runtime::DeterminismMode;
 use crate::runtime::{CullingMode, QualityProfile};
 
-pub const SCENE_FORMAT_VERSION: u32 = 11;
+pub const SCENE_FORMAT_VERSION: u32 = 12;
 const COMPILED_MAGIC: &[u8; 8] = b"RSCENE01";
 
 #[derive(Debug)]
@@ -287,8 +287,10 @@ impl From<LegacySceneDocumentV5> for SceneDocument {
 }
 
 /// Cooked shape of version 8, before material names, with
-/// [`SceneMaterialDataV9`] the shape of version 9, before flat shading, and
-/// with [`SceneMaterialDataV10`] the shape of version 10, before sway.
+/// [`SceneMaterialDataV9`] the shape of version 9, before flat shading,
+/// with [`SceneMaterialDataV10`] the shape of version 10, before sway, and
+/// with [`SceneMaterialDataV11`] the shape of version 11, before
+/// double-sided materials.
 #[derive(Serialize, Deserialize)]
 struct LegacySceneDocumentV8<M = SceneMaterialDataV8> {
     format_version: u32,
@@ -386,6 +388,23 @@ struct SceneMaterialDataV10 {
     emissive_texture: Option<PathBuf>,
 }
 
+/// Cooked material of version 11, before double-sided materials: the
+/// version 10 fields followed by sway.
+#[derive(Serialize, Deserialize)]
+struct SceneMaterialDataV11 {
+    rest: SceneMaterialDataV10,
+    sway: MaterialSway,
+}
+
+impl From<SceneMaterialDataV11> for SceneMaterialData {
+    fn from(material: SceneMaterialDataV11) -> Self {
+        Self {
+            sway: material.sway,
+            ..material.rest.into()
+        }
+    }
+}
+
 impl From<SceneMaterialDataV10> for SceneMaterialData {
     fn from(material: SceneMaterialDataV10) -> Self {
         Self {
@@ -408,6 +427,7 @@ impl From<SceneMaterialDataV10> for SceneMaterialData {
             occlusion_texture: material.occlusion_texture,
             emissive_texture: material.emissive_texture,
             sway: MaterialSway::default(),
+            double_sided: false,
         }
     }
 }
@@ -443,6 +463,7 @@ impl From<SceneMaterialDataV8> for SceneMaterialData {
             occlusion_texture: material.occlusion_texture,
             emissive_texture: material.emissive_texture,
             sway: MaterialSway::default(),
+            double_sided: false,
         }
     }
 }
@@ -623,6 +644,7 @@ impl From<SceneEntityV7> for SceneEntity {
                                 occlusion_texture: material.occlusion_texture,
                                 emissive_texture: material.emissive_texture,
                                 sway: MaterialSway::default(),
+                                double_sided: false,
                             })
                         }
                     },
@@ -798,6 +820,7 @@ impl From<LegacySceneMeshRendererV4> for SceneMeshRenderer {
                         occlusion_texture: material.occlusion_texture,
                         emissive_texture: material.emissive_texture,
                         sway: MaterialSway::default(),
+                        double_sided: false,
                     })
                 }
             },
@@ -1065,6 +1088,10 @@ pub struct SceneMaterialData {
     /// end before it.
     #[serde(default)]
     pub sway: MaterialSway,
+    /// Draw back faces too; see [`MaterialAsset::double_sided`]. Cooked
+    /// version 11 scenes end before it.
+    #[serde(default)]
+    pub double_sided: bool,
 }
 
 fn default_uv_scale() -> [f32; 2] {
@@ -3065,6 +3092,11 @@ fn decode_scene(bytes: &[u8]) -> Result<SceneDocument, SceneIoError> {
                 compiled,
             )?
             .into()
+        } else if version == 11 {
+            crate::assets::deserialize_bounded::<
+                LegacySceneDocumentV8<SceneMaterialDataV11>,
+            >(compiled)?
+            .into()
         } else if version == 10 {
             crate::assets::deserialize_bounded::<
                 LegacySceneDocumentV8<SceneMaterialDataV10>,
@@ -3163,7 +3195,7 @@ fn migrate_scene_document(
     document: &mut SceneDocument,
 ) -> Result<(), SceneIoError> {
     match document.format_version {
-        0..=10 => {
+        0..=11 => {
             // Versions before programmable GPU watches, render settings, and
             // simulation settings
             // use safe defaults for the fields that were added later.
@@ -3262,6 +3294,7 @@ fn scene_material(
         occlusion_texture: texture_path(material.occlusion_texture)?,
         emissive_texture: texture_path(material.emissive_texture)?,
         sway: material.sway,
+        double_sided: material.double_sided,
     })
 }
 
@@ -3440,6 +3473,7 @@ fn runtime_material(
         // ponytail: scene files do not save `wettable` yet; that needs a
         // cooked format version. Games set it in code.
         wettable: false,
+        double_sided: material.double_sided,
         splat: false,
         splat_scale: [1.0; 4],
         // ponytail: scene files do not save surface shaders yet; that
@@ -4490,6 +4524,61 @@ mod tests {
         text.as_object_mut().unwrap().remove("sway");
         let parsed: SceneMaterialData = serde_json::from_value(text).unwrap();
         assert_eq!(parsed.sway, MaterialSway::default());
+    }
+
+    #[test]
+    fn version_eleven_cooked_scenes_load_single_sided_and_sides_round_trip() {
+        let sway = MaterialSway {
+            amplitude: 0.02,
+            frequency: 0.5,
+            height: 3.0,
+        };
+        let v11 = migrate_legacy(
+            11,
+            SceneMaterialDataV11 {
+                rest: SceneMaterialDataV10 {
+                    name: "leaf".into(),
+                    model: SceneMaterialModel::Pbr,
+                    alpha_mode: SceneAlphaMode::Mask { cutoff: 0.5 },
+                    base_color: [0.2, 0.5, 0.1, 1.0],
+                    emissive: [0.0; 3],
+                    metallic: 0.0,
+                    roughness: 0.8,
+                    transmission: 0.0,
+                    ior: 1.5,
+                    thickness: 0.0,
+                    uv_scale: [1.0; 2],
+                    uv_offset: [0.0; 2],
+                    flat_shading: false,
+                    base_color_texture: None,
+                    normal_texture: None,
+                    metallic_roughness_texture: None,
+                    occlusion_texture: None,
+                    emissive_texture: Some("glow.png".into()),
+                },
+                sway,
+            },
+        );
+        assert_eq!(v11.name, "leaf");
+        assert_eq!(v11.emissive_texture, Some("glow.png".into()));
+        assert_eq!(v11.sway, sway);
+        assert!(!v11.double_sided);
+
+        let mut assets = AssetServer::default();
+        let material = MaterialAsset {
+            double_sided: true,
+            ..MaterialAsset::default()
+        };
+        let data = scene_material(&material, &assets).unwrap();
+        let cooked: SceneMaterialData =
+            bincode::deserialize(&bincode::serialize(&data).unwrap()).unwrap();
+        assert!(cooked.double_sided);
+        assert_eq!(runtime_material(&cooked, &mut assets).unwrap(), material);
+        // Text scenes written before double-sided materials still parse.
+        let mut text = serde_json::to_value(&data).unwrap();
+        text.as_object_mut().unwrap().remove("double_sided");
+        let parsed: SceneMaterialData = serde_json::from_value(text).unwrap();
+        assert!(!parsed.double_sided);
     }
 
     #[test]

@@ -665,7 +665,7 @@ struct ShadowUpload {
     /// Cluster near plane in x and `ln(far / near)` in y.
     cluster_depth: [f32; 4],
     /// x is how much shadows block the fog's glow toward the sun; y counts
-    /// the fog volumes.
+    /// the fog volumes; z is the fog's ambient tint.
     fog_shafts: [f32; 4],
     /// World-to-box matrix of each fog volume; the box spans -1..1.
     fog_volumes: [[[f32; 4]; 4]; MAX_FOG_VOLUMES],
@@ -1979,7 +1979,8 @@ pub struct SceneRenderer {
     /// upload budget, so a sixteenth of the largest device-local heap.
     contact_hash_budget: DeviceSize,
     /// Depth-only pass into `shadow_map`; shares the main pipeline layout.
-    shadow_pipeline: Arc<GraphicsPipeline>,
+    /// The second one keeps back faces, for double-sided materials.
+    shadow_pipeline: [Arc<GraphicsPipeline>; 2],
     shadow_framebuffer: Arc<Framebuffer>,
     shadow_map: Arc<ImageView>,
     shadow_sampler: Arc<Sampler>,
@@ -2035,8 +2036,9 @@ pub struct SceneRenderer {
     /// one; indirect light reprojects into it.
     scene_color_view_projection: Option<Matrix4<f32>>,
     /// Depth-only opaque pass into `depth` that ambient occlusion traces;
-    /// shares the main pipeline layout.
-    depth_prepass_pipeline: Arc<GraphicsPipeline>,
+    /// shares the main pipeline layout. The second one keeps back faces,
+    /// for double-sided materials.
+    depth_prepass_pipeline: [Arc<GraphicsPipeline>; 2],
     /// Rebuilt with `depth`.
     depth_prepass_framebuffer: Arc<Framebuffer>,
     depth_extent: [u32; 2],
@@ -2390,8 +2392,10 @@ impl SceneRenderer {
         let occlusion =
             OcclusionTargets::new(&memory_allocator, initial_extent)?;
         let depth_prepass_pipeline = create_depth_prepass(&queue, &pipeline)?;
-        let depth_prepass_framebuffer =
-            create_depth_prepass_framebuffer(&depth_prepass_pipeline, &depth)?;
+        let depth_prepass_framebuffer = create_depth_prepass_framebuffer(
+            &depth_prepass_pipeline[0],
+            &depth,
+        )?;
         let tonemap_set = create_tonemap_set(
             &descriptor_allocator,
             &tonemap_pipeline,
@@ -2427,7 +2431,8 @@ impl SceneRenderer {
         name_object(&*cull_pipeline, "Culling");
         name_object(&*depth_pyramid_copy_pipeline, "Depth pyramid copy");
         name_object(&*depth_pyramid_reduce_pipeline, "Depth pyramid reduce");
-        name_object(&*shadow_pipeline, "Shadow");
+        name_object(&*shadow_pipeline[0], "Shadow");
+        name_object(&*shadow_pipeline[1], "Shadow double-sided");
         for (index, context) in frame_contexts.iter().enumerate() {
             if let Some(pool) = &context.timestamps {
                 name_object(&**pool, &format!("Pass timestamps {index}"));
@@ -3886,7 +3891,7 @@ impl SceneRenderer {
                 fog_shafts: [
                     fog.map_or(0.0, |fog| fog.light_shafts.clamp(0.0, 1.0)),
                     fog_volumes.len() as f32,
-                    0.0,
+                    fog.map_or(0.0, |fog| fog.ambient_tint.clamp(0.0, 1.0)),
                     0.0,
                 ],
                 fog_volumes: std::array::from_fn(|index| {
@@ -4868,6 +4873,14 @@ impl SceneRenderer {
             offset: visible.offset,
             extent: visible.extent,
         };
+        // Double-sided materials draw with the pipeline twins that keep
+        // back faces.
+        let double_sided = |material: Handle<MaterialAsset>| {
+            assets
+                .materials
+                .get(material)
+                .is_some_and(|m| m.double_sided)
+        };
         // The shadow map is cleared even without a shadowed light, so the
         // main pass always samples initialized depth.
         passes.begin(&mut commands, FramePass::Shadow)?;
@@ -4903,8 +4916,9 @@ impl SceneRenderer {
                 (index as u32 % tiles) * tile_size,
                 (index as u32 / tiles) * tile_size,
             ];
+            let mut bound_shadow = &self.shadow_pipeline[0];
             commands
-                .bind_pipeline_graphics(self.shadow_pipeline.clone())
+                .bind_pipeline_graphics(bound_shadow.clone())
                 .map_err(|error| SceneRenderError(error.to_string()))?
                 .bind_descriptor_sets(
                     PipelineBindPoint::Graphics,
@@ -4987,6 +5001,14 @@ impl SceneRenderer {
                 if runs.is_empty() {
                     continue;
                 }
+                let wanted = &self.shadow_pipeline
+                    [usize::from(double_sided(batch.material))];
+                if !Arc::ptr_eq(wanted, bound_shadow) {
+                    commands
+                        .bind_pipeline_graphics(wanted.clone())
+                        .map_err(|error| SceneRenderError(error.to_string()))?;
+                    bound_shadow = wanted;
+                }
                 commands
                     .bind_vertex_buffers(0, mesh.vertices.clone())
                     .map_err(|error| SceneRenderError(error.to_string()))?
@@ -5027,17 +5049,22 @@ impl SceneRenderer {
             &self.prepared_materials,
             &render_world.fog_shader,
         );
-        // `pipeline`, or the material's surface shader pipeline for `pass`.
+        // `pipeline`, or the material's surface shader pipeline for `pass`;
+        // a double-sided material takes the twin that keeps back faces. No
+        // pass is the depth prepass.
         let surface_pipeline =
             |material: Handle<MaterialAsset>,
              pass: Option<usize>,
              pipeline: &Arc<GraphicsPipeline>| {
-                pass.and_then(|pass| {
-                    surface
-                        .get(&material.key())
-                        .map(|pipelines| &pipelines[pass])
-                })
-                .unwrap_or(pipeline)
+                let sides = double_sided(material);
+                match (pass, surface.get(&material.key())) {
+                    (Some(pass), Some(pipelines)) => {
+                        &pipelines[pass + 3 * usize::from(sides)]
+                    }
+                    (Some(pass), None) if sides => &active.double_sided[pass],
+                    (None, _) if sides => &self.depth_prepass_pipeline[1],
+                    _ => pipeline,
+                }
                 .clone()
             };
         let texture_set = |material: Handle<MaterialAsset>| {
@@ -5209,7 +5236,7 @@ impl SceneRenderer {
                 &mut commands,
                 &mut passes,
                 early_cull.or(gpu_cull),
-                &self.depth_prepass_pipeline,
+                &self.depth_prepass_pipeline[0],
                 None,
             )?;
             passes.end(&mut commands)?;
@@ -5463,17 +5490,20 @@ impl SceneRenderer {
                 else {
                     continue;
                 };
-                let wanted = surface_pipeline(
-                    item.material,
-                    Some(1),
-                    &active.blend_pipeline,
-                );
-                if !Arc::ptr_eq(&wanted, &bound_pipeline) {
-                    commands
-                        .bind_pipeline_graphics(wanted.clone())
-                        .map_err(|error| SceneRenderError(error.to_string()))?;
-                    bound_pipeline = wanted;
-                }
+                // A double-sided item draws twice, back faces then front
+                // faces, so on a closed mesh the near side blends over the
+                // far side whatever the triangle order.
+                let front = surface
+                    .get(&item.material.key())
+                    .map_or(&active.blend_pipeline, |pipelines| &pipelines[1])
+                    .clone();
+                let back = double_sided(item.material).then(|| {
+                    surface_pipeline(
+                        item.material,
+                        Some(1),
+                        &active.blend_pipeline,
+                    )
+                });
                 let set = texture_set(item.material);
                 if !bound_texture
                     .as_ref()
@@ -5493,15 +5523,25 @@ impl SceneRenderer {
                     render_instances.draw_meshes.len() + item.instance as usize
                         - blended_base
                 });
-                draw_instances(
-                    &mut commands,
-                    mesh,
-                    blended_list,
-                    item.instance,
-                    1,
-                    group.and_then(|group| indirect(gpu_cull, group)),
-                    &recorded,
-                )?;
+                for wanted in back.into_iter().chain([front]) {
+                    if !Arc::ptr_eq(&wanted, &bound_pipeline) {
+                        commands
+                            .bind_pipeline_graphics(wanted.clone())
+                            .map_err(|error| {
+                                SceneRenderError(error.to_string())
+                            })?;
+                        bound_pipeline = wanted;
+                    }
+                    draw_instances(
+                        &mut commands,
+                        mesh,
+                        blended_list,
+                        item.instance,
+                        1,
+                        group.and_then(|group| indirect(gpu_cull, group)),
+                        &recorded,
+                    )?;
+                }
             }
         }
         let sprites = &render_world.sprites;
@@ -8963,7 +9003,7 @@ impl SceneRenderer {
                 OcclusionTargets::new(&self.memory_allocator, extent)?;
             self.scene_color_view_projection = None;
             self.depth_prepass_framebuffer = create_depth_prepass_framebuffer(
-                &self.depth_prepass_pipeline,
+                &self.depth_prepass_pipeline[0],
                 &self.depth,
             )?;
             self.tonemap_set = create_tonemap_set(
@@ -9010,15 +9050,16 @@ fn lod_groups(assets: &AssetServer) -> HashMap<u64, &LodGroupAsset> {
 }
 
 /// What a draw needs from a material besides the per-instance data: its
-/// textures, whether screen-space reflections draw it, and a hash of its
-/// surface shader (0 for none). Materials that agree share a batch, so a
-/// scene of many flat colors draws once per mesh.
-type MaterialGroup = ([Option<u64>; MATERIAL_TEXTURES], bool, u64);
+/// textures, whether screen-space reflections draw it, a hash of its
+/// surface shader (0 for none), and whether it is double-sided (it picks the
+/// pipeline). Materials that agree share a batch, so a scene of many flat
+/// colors draws once per mesh.
+type MaterialGroup = ([Option<u64>; MATERIAL_TEXTURES], bool, u64, bool);
 
 fn material_group(material: Option<&MaterialAsset>) -> MaterialGroup {
     use std::hash::{Hash, Hasher};
     let Some(material) = material else {
-        return ([None; MATERIAL_TEXTURES], false, 0);
+        return ([None; MATERIAL_TEXTURES], false, 0, false);
     };
     let shader = if material.shader.is_empty() {
         0
@@ -9032,6 +9073,7 @@ fn material_group(material: Option<&MaterialAsset>) -> MaterialGroup {
         material.model == MaterialModel::Pbr
             && material.roughness < SSR_MAX_ROUGHNESS,
         shader,
+        material.double_sided,
     )
 }
 
@@ -10320,6 +10362,10 @@ struct MainPasses {
     blend_pipeline: Arc<GraphicsPipeline>,
     /// Adds screen-space reflections over glossy opaque surfaces.
     reflection_pipeline: Arc<GraphicsPipeline>,
+    /// `pipeline`, `blend_pipeline` and `reflection_pipeline` for
+    /// double-sided materials: without face culling, except the blended twin,
+    /// which draws only back faces, before `blend_pipeline` draws the front.
+    double_sided: [Arc<GraphicsPipeline>; 3],
     debug_pipeline: Arc<GraphicsPipeline>,
     debug_on_top_pipeline: Arc<GraphicsPipeline>,
     /// 2D sprites over the tone-mapped output.
@@ -10358,6 +10404,13 @@ impl MainPasses {
             &*self.reflection_pipeline,
             &format!("Reflections{suffix}"),
         );
+        for (pipeline, name) in
+            self.double_sided
+                .iter()
+                .zip(["Opaque", "Blended", "Reflections"])
+        {
+            name_object(&**pipeline, &format!("{name} double-sided{suffix}"));
+        }
         name_object(&*self.debug_pipeline, &format!("Debug lines{suffix}"));
         name_object(
             &*self.debug_on_top_pipeline,
@@ -10509,13 +10562,14 @@ fn create_main_passes(
     let early_render_pass = main_pass!(DontCare, Clear, Store, Clear, Store);
     let late_render_pass = main_pass!(Store, Load, DontCare, Load, DontCare);
     let middle_render_pass = main_pass!(DontCare, Load, Store, Load, Store);
-    let [pipeline, blend_pipeline, reflection_pipeline] = create_pipelines(
-        queue.clone(),
-        render_pass.clone(),
-        samples,
-        shared.map(|passes| passes.pipeline.layout().clone()),
-        None,
-    )?;
+    let [pipeline, blend_pipeline, reflection_pipeline, double_sided @ ..] =
+        create_pipelines(
+            queue.clone(),
+            render_pass.clone(),
+            samples,
+            shared.map(|passes| passes.pipeline.layout().clone()),
+            None,
+        )?;
     Ok(MainPasses {
         particle_pipelines: [
             create_particle_pipeline(
@@ -10593,6 +10647,7 @@ fn create_main_passes(
         pipeline,
         blend_pipeline,
         reflection_pipeline,
+        double_sided,
     })
 }
 
@@ -10862,12 +10917,13 @@ fn create_sky_pipeline(
 }
 
 /// Single-sample depth-only pass into the scene depth that ambient
-/// occlusion traces, and its pipeline on the main layout. The pass leaves
-/// depth in the layout the trace samples it in.
+/// occlusion traces, and its pipeline on the main layout, then the same
+/// pipeline without back-face culling for double-sided materials. The pass
+/// leaves depth in the layout the trace samples it in.
 fn create_depth_prepass(
     queue: &Arc<Queue>,
     main_pipeline: &Arc<GraphicsPipeline>,
-) -> Result<Arc<GraphicsPipeline>, SceneRenderError> {
+) -> Result<[Arc<GraphicsPipeline>; 2], SceneRenderError> {
     let device = queue.device().clone();
     let render_pass = vulkano::single_pass_renderpass!(
         device.clone(),
@@ -10904,43 +10960,54 @@ fn create_depth_prepass(
         })?;
     let subpass = Subpass::from(render_pass, 0)
         .ok_or_else(|| SceneRenderError("prepass subpass is missing".into()))?;
-    let pipeline = GraphicsPipeline::new(
-        device,
-        None,
-        GraphicsPipelineCreateInfo {
-            stages: [
-                PipelineShaderStageCreateInfo::new(vertex.clone()),
-                PipelineShaderStageCreateInfo::new(fragment),
-            ]
-            .into_iter()
-            .collect(),
-            vertex_input_state: Some(
-                [SceneVertex::per_vertex(), VisibleInstance::per_instance()]
-                    .definition(&vertex)
-                    .map_err(|error| SceneRenderError(error.to_string()))?,
-            ),
-            input_assembly_state: Some(InputAssemblyState::default()),
-            viewport_state: Some(ViewportState::default()),
-            rasterization_state: Some(RasterizationState {
-                cull_mode: CullMode::Back,
-                front_face: FrontFace::CounterClockwise,
-                ..Default::default()
-            }),
-            multisample_state: Some(MultisampleState::default()),
-            depth_stencil_state: Some(DepthStencilState {
-                depth: Some(DepthState::simple()),
-                ..Default::default()
-            }),
-            dynamic_state: [DynamicState::Viewport, DynamicState::Scissor]
+    let create = |cull_mode: CullMode| {
+        GraphicsPipeline::new(
+            device.clone(),
+            None,
+            GraphicsPipelineCreateInfo {
+                stages: [
+                    PipelineShaderStageCreateInfo::new(vertex.clone()),
+                    PipelineShaderStageCreateInfo::new(fragment.clone()),
+                ]
                 .into_iter()
                 .collect(),
-            subpass: Some(PipelineSubpassType::BeginRenderPass(subpass)),
-            ..GraphicsPipelineCreateInfo::layout(main_pipeline.layout().clone())
-        },
-    )
-    .map_err(|error| SceneRenderError(error.to_string()))?;
-    name_object(&*pipeline, "Depth prepass");
-    Ok(pipeline)
+                vertex_input_state: Some(
+                    [
+                        SceneVertex::per_vertex(),
+                        VisibleInstance::per_instance(),
+                    ]
+                    .definition(&vertex)
+                    .map_err(|error| SceneRenderError(error.to_string()))?,
+                ),
+                input_assembly_state: Some(InputAssemblyState::default()),
+                viewport_state: Some(ViewportState::default()),
+                rasterization_state: Some(RasterizationState {
+                    cull_mode,
+                    front_face: FrontFace::CounterClockwise,
+                    ..Default::default()
+                }),
+                multisample_state: Some(MultisampleState::default()),
+                depth_stencil_state: Some(DepthStencilState {
+                    depth: Some(DepthState::simple()),
+                    ..Default::default()
+                }),
+                dynamic_state: [DynamicState::Viewport, DynamicState::Scissor]
+                    .into_iter()
+                    .collect(),
+                subpass: Some(PipelineSubpassType::BeginRenderPass(
+                    subpass.clone(),
+                )),
+                ..GraphicsPipelineCreateInfo::layout(
+                    main_pipeline.layout().clone(),
+                )
+            },
+        )
+        .map_err(|error| SceneRenderError(error.to_string()))
+    };
+    let pipelines = [create(CullMode::Back)?, create(CullMode::None)?];
+    name_object(&*pipelines[0], "Depth prepass");
+    name_object(&*pipelines[1], "Depth prepass double-sided");
+    Ok(pipelines)
 }
 
 /// Framebuffer of the depth prepass over `depth`.
@@ -10962,17 +11029,18 @@ fn create_depth_prepass_framebuffer(
     .map_err(|error| SceneRenderError(error.to_string()))
 }
 
-/// Creates the opaque/mask, alpha-blend and reflection overlay pipelines.
-/// They share one layout so descriptor sets and push constants stay bound
-/// between them. `fragment` replaces the built-in scene fragment shader,
-/// for a material's surface shader.
+/// Creates the opaque/mask, alpha-blend and reflection overlay pipelines,
+/// then the same three without back-face culling for double-sided
+/// materials. They share one layout so descriptor sets and push constants
+/// stay bound between them. `fragment` replaces the built-in scene fragment
+/// shader, for a material's surface shader.
 fn create_pipelines(
     queue: Arc<Queue>,
     render_pass: Arc<RenderPass>,
     samples: u32,
     layout: Option<Arc<PipelineLayout>>,
     fragment: Option<Arc<vulkano::shader::ShaderModule>>,
-) -> Result<[Arc<GraphicsPipeline>; 3], SceneRenderError> {
+) -> Result<[Arc<GraphicsPipeline>; 6], SceneRenderError> {
     let vertex = vertex_shader::load(queue.device().clone())
         .map_err(|error| SceneRenderError(error.to_string()))?
         .entry_point("main")
@@ -11016,7 +11084,7 @@ fn create_pipelines(
         .ok_or_else(|| SceneRenderError("scene subpass is missing".into()))?;
     let rasterization_samples = sample_count(samples)?;
     // Pass 0 opaque, 1 blended, 2 reflection overlay; see `PASS`.
-    let create = |pass: u32| {
+    let create = |pass: u32, cull_mode: CullMode| {
         GraphicsPipeline::new(
             queue.device().clone(),
             None,
@@ -11033,7 +11101,7 @@ fn create_pipelines(
                 input_assembly_state: Some(InputAssemblyState::default()),
                 viewport_state: Some(ViewportState::default()),
                 rasterization_state: Some(RasterizationState {
-                    cull_mode: CullMode::Back,
+                    cull_mode,
                     // Source meshes are CCW when viewed from outside. The clip
                     // correction makes that convention match Vulkan framebuffer
                     // space; changing this to clockwise renders the cube inside-out.
@@ -11090,7 +11158,16 @@ fn create_pipelines(
         )
         .map_err(|error| SceneRenderError(error.to_string()))
     };
-    Ok([create(0)?, create(1)?, create(2)?])
+    Ok([
+        create(0, CullMode::Back)?,
+        create(1, CullMode::Back)?,
+        create(2, CullMode::Back)?,
+        create(0, CullMode::None)?,
+        // A double-sided blended surface draws its back faces with this
+        // twin, then its front faces over them with the culled one.
+        create(1, CullMode::Front)?,
+        create(2, CullMode::None)?,
+    ])
 }
 
 /// Source, sample count and pipeline of the last scene-wide custom shader.
@@ -11126,9 +11203,10 @@ fn cached_pipeline(
 
 /// Pipelines per surface shader, fog shader and sample count.
 type SurfacePipelines =
-    HashMap<(String, String, u32), Result<[Arc<GraphicsPipeline>; 3], String>>;
+    HashMap<(String, String, u32), Result<[Arc<GraphicsPipeline>; 6], String>>;
 
-/// Opaque, blended and overlay pipelines per material key for materials
+/// Opaque, blended and overlay pipelines, then their double-sided twins
+/// (the blended one draws back faces only), per material key for materials
 /// with a working surface shader, built for `passes` at `samples`. With
 /// `fog`, the scene's fog shader, every material gets them, running that
 /// fog. Shaders no prepared material uses any more leave the cache.
@@ -11139,7 +11217,7 @@ fn surface_pipelines(
     samples: u32,
     materials: &HashMap<u64, PreparedMaterial>,
     fog: &str,
-) -> HashMap<u64, [Arc<GraphicsPipeline>; 3]> {
+) -> HashMap<u64, [Arc<GraphicsPipeline>; 6]> {
     cache.retain(|(source, cached_fog, _), _| {
         cached_fog == fog
             && materials
@@ -11230,9 +11308,10 @@ fn particle_pipelines(
         .collect()
 }
 
-/// Pipeline, framebuffer, shadow map, and comparison sampler.
+/// Pipeline and its double-sided twin, framebuffer, shadow map, and
+/// comparison sampler.
 type ShadowPass = (
-    Arc<GraphicsPipeline>,
+    [Arc<GraphicsPipeline>; 2],
     Arc<Framebuffer>,
     Arc<ImageView>,
     Arc<Sampler>,
@@ -11294,46 +11373,57 @@ fn create_shadow_pass(
         })?;
     let subpass = Subpass::from(render_pass, 0)
         .ok_or_else(|| SceneRenderError("shadow subpass is missing".into()))?;
-    let pipeline = GraphicsPipeline::new(
-        device,
-        None,
-        GraphicsPipelineCreateInfo {
-            stages: [PipelineShaderStageCreateInfo::new(vertex.clone())]
-                .into_iter()
-                .collect(),
-            vertex_input_state: Some(
-                SceneVertex::per_vertex()
-                    .definition(&vertex)
-                    .map_err(|error| SceneRenderError(error.to_string()))?,
-            ),
-            input_assembly_state: Some(InputAssemblyState::default()),
-            viewport_state: Some(ViewportState::default()),
-            rasterization_state: Some(RasterizationState {
-                cull_mode: CullMode::Back,
-                front_face: FrontFace::CounterClockwise,
-                // Slope-scaled bias keeps lit surfaces from shadowing
-                // themselves at grazing light angles.
-                depth_bias: Some(DepthBiasState {
-                    constant_factor: 1.25,
-                    clamp: 0.0,
-                    slope_factor: 1.75,
+    let create = |cull_mode: CullMode| {
+        GraphicsPipeline::new(
+            device.clone(),
+            None,
+            GraphicsPipelineCreateInfo {
+                stages: [PipelineShaderStageCreateInfo::new(vertex.clone())]
+                    .into_iter()
+                    .collect(),
+                vertex_input_state: Some(
+                    SceneVertex::per_vertex()
+                        .definition(&vertex)
+                        .map_err(|error| SceneRenderError(error.to_string()))?,
+                ),
+                input_assembly_state: Some(InputAssemblyState::default()),
+                viewport_state: Some(ViewportState::default()),
+                rasterization_state: Some(RasterizationState {
+                    cull_mode,
+                    front_face: FrontFace::CounterClockwise,
+                    // Slope-scaled bias keeps lit surfaces from shadowing
+                    // themselves at grazing light angles.
+                    depth_bias: Some(DepthBiasState {
+                        constant_factor: 1.25,
+                        clamp: 0.0,
+                        slope_factor: 1.75,
+                    }),
+                    ..Default::default()
                 }),
-                ..Default::default()
-            }),
-            multisample_state: Some(MultisampleState::default()),
-            depth_stencil_state: Some(DepthStencilState {
-                depth: Some(DepthState::simple()),
-                ..Default::default()
-            }),
-            dynamic_state: [DynamicState::Viewport, DynamicState::Scissor]
-                .into_iter()
-                .collect(),
-            subpass: Some(PipelineSubpassType::BeginRenderPass(subpass)),
-            ..GraphicsPipelineCreateInfo::layout(main_pipeline.layout().clone())
-        },
-    )
-    .map_err(|error| SceneRenderError(error.to_string()))?;
-    Ok((pipeline, framebuffer, shadow_map, sampler))
+                multisample_state: Some(MultisampleState::default()),
+                depth_stencil_state: Some(DepthStencilState {
+                    depth: Some(DepthState::simple()),
+                    ..Default::default()
+                }),
+                dynamic_state: [DynamicState::Viewport, DynamicState::Scissor]
+                    .into_iter()
+                    .collect(),
+                subpass: Some(PipelineSubpassType::BeginRenderPass(
+                    subpass.clone(),
+                )),
+                ..GraphicsPipelineCreateInfo::layout(
+                    main_pipeline.layout().clone(),
+                )
+            },
+        )
+        .map_err(|error| SceneRenderError(error.to_string()))
+    };
+    Ok((
+        [create(CullMode::Back)?, create(CullMode::None)?],
+        framebuffer,
+        shadow_map,
+        sampler,
+    ))
 }
 
 /// Creates a `size`-texel square shadow map and its framebuffer.
@@ -14005,6 +14095,7 @@ mod tests {
                     [Some(m.key()), None, None, None, None, None, None],
                     false,
                     0,
+                    false,
                 )
             },
         );
@@ -14033,9 +14124,15 @@ mod tests {
             roughness: 0.2,
             ..MaterialAsset::default()
         });
+        // Double-sided surfaces bind another pipeline, so they batch apart.
+        let leaf = assets.materials.insert(MaterialAsset {
+            roughness: 0.8,
+            double_sided: true,
+            ..MaterialAsset::default()
+        });
         let renderables = colored
             .iter()
-            .chain([&glossy])
+            .chain([&glossy, &leaf])
             .enumerate()
             .map(|(index, material)| crate::runtime::ExtractedRenderable {
                 entity: bevy_ecs::entity::Entity::from_raw_u32(index as u32)
@@ -14056,7 +14153,7 @@ mod tests {
         );
 
         let counts = batches.iter().map(|b| b.instance_count);
-        assert_eq!(counts.collect::<Vec<_>>(), [4, 1]);
+        assert_eq!(counts.collect::<Vec<_>>(), [4, 1, 1]);
     }
 
     #[test]
@@ -14097,6 +14194,7 @@ mod tests {
                     [Some(m.key()), None, None, None, None, None, None],
                     false,
                     0,
+                    false,
                 )
             },
         );
@@ -14501,6 +14599,49 @@ mod tests {
         scene.render_world.fog = Some(fog);
         let [r, g, b] = render_pixel(&mut scene, center);
         assert!(r > 150 && g < 50 && b < 50, "dense fog: {r} {g} {b}");
+        // In dim light the fog keeps its color, unless tinted by the light.
+        scene.render_world.ambient_light = Some(crate::runtime::AmbientLight {
+            color: [1.0; 3],
+            intensity: 0.05,
+        });
+        scene.render_world.lights_revision += 1;
+        let [plain, ..] = render_pixel(&mut scene, center);
+        scene.render_world.fog = Some(crate::runtime::Fog {
+            ambient_tint: 1.0,
+            ..fog
+        });
+        let [tinted, ..] = render_pixel(&mut scene, center);
+        assert!(
+            plain > 150 && tinted < plain / 2,
+            "dim light: plain {plain}, tinted {tinted}"
+        );
+        // A sun brightens tinted fog by its height in the sky, as it lights
+        // level ground: a high sun more than a sun 5 degrees up. Both shine
+        // across the view, so neither adds sun_scatter glow.
+        let mut sun_at = |degrees: f32| {
+            let height = degrees.to_radians();
+            scene.render_world.directional_lights.clear();
+            push_directional_light(
+                &mut scene,
+                Vector3::new(-height.cos(), -height.sin(), 0.0),
+                0.5 * crate::runtime::DirectionalLight::LUX_PER_UNIT,
+                false,
+            );
+            scene.render_world.lights_revision += 1;
+            render_pixel(&mut scene, center)[0]
+        };
+        let high = sun_at(90.0);
+        let low = sun_at(5.0);
+        assert!(
+            high > tinted * 3 && low < high / 2 && low >= tinted,
+            "tinted fog: high sun {high}, low sun {low}, no sun {tinted}"
+        );
+        scene.render_world.directional_lights.clear();
+        scene.render_world.ambient_light = Some(crate::runtime::AmbientLight {
+            color: [1.0; 3],
+            intensity: 1.0,
+        });
+        scene.render_world.lights_revision += 1;
         // Fog far below the surface has thinned out to nothing.
         scene.render_world.fog = Some(crate::runtime::Fog {
             height: -10.0,
@@ -16928,6 +17069,277 @@ mod tests {
             assert_eq!(red < 30, shadowed, "{quality:?}, got r={red}");
             assert_eq!(scene.renderer.shadow_framebuffer.extent(), [size; 2]);
         }
+    }
+
+    /// Turns renderable `index` of `scene` into a quad at `offset`, scaled
+    /// 4 by 4 and turned half a turn about Y, so its back faces the camera
+    /// and the +Z side.
+    fn turn_into_back_quad(
+        scene: &mut SlabScene,
+        index: usize,
+        offset: Vector3<f32>,
+    ) {
+        let renderable = &mut scene.render_world.renderables[index];
+        renderable.mesh = scene
+            .assets
+            .builtin_primitive(crate::assets::PrimitiveShape::Quad);
+        renderable.transform.matrix = (Matrix4::new_translation(&offset)
+            * Matrix4::from_axis_angle(
+                &Vector3::y_axis(),
+                std::f32::consts::PI,
+            )
+            * Matrix4::new_nonuniform_scaling(&Vector3::new(4.0, 4.0, 1.0)))
+        .into();
+    }
+
+    /// Adds a shadowless or shadowed directional light shining along
+    /// `direction`.
+    fn push_directional_light(
+        scene: &mut SlabScene,
+        direction: Vector3<f32>,
+        illuminance: f32,
+        shadows: bool,
+    ) {
+        scene.render_world.directional_lights.push(
+            crate::runtime::ExtractedDirectionalLight {
+                entity: bevy_ecs::entity::Entity::from_raw_u32(2000).unwrap(),
+                transform: crate::runtime::GlobalTransform {
+                    matrix: nalgebra::Rotation3::rotation_between(
+                        &-Vector3::z(),
+                        &direction.normalize(),
+                    )
+                    .unwrap()
+                    .to_homogeneous()
+                    .into(),
+                },
+                light: crate::runtime::DirectionalLight {
+                    color: [1.0; 3],
+                    illuminance,
+                    shadows,
+                },
+            },
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
+    )]
+    fn double_sided_materials_draw_and_light_back_faces() {
+        if vulkano::VulkanLibrary::new().is_err() {
+            eprintln!("skipping: no Vulkan driver present");
+            return;
+        }
+        use crate::assets::Assets;
+        // A quad seen from behind, lit from the camera side with no ambient
+        // light; returns the center [r, g, b].
+        let render = |light: Vector3<f32>,
+                      material: &dyn Fn(
+            &mut Assets<TextureAsset>,
+        ) -> MaterialAsset| {
+            let mut scene = SlabScene::new(&[(0.0, MaterialAsset::default())]);
+            turn_into_back_quad(&mut scene, 0, Vector3::zeros());
+            let handle = scene.render_world.renderables[0].material;
+            let material = material(&mut scene.assets.textures);
+            *scene.assets.materials.get_mut(handle).unwrap() = material;
+            scene.render_world.ambient_light =
+                Some(crate::runtime::AmbientLight {
+                    color: [0.0; 3],
+                    intensity: 0.0,
+                });
+            push_directional_light(&mut scene, light, 50_000.0, false);
+            let before = scene.now();
+            scene
+                .render(before)
+                .then_signal_fence_and_flush()
+                .unwrap()
+                .wait(None)
+                .unwrap();
+            let [b, g, r, _] = scene.center_pixel();
+            [r, g, b]
+        };
+        let facing = -Vector3::z();
+        let sides = |double_sided: bool| {
+            move |_: &mut Assets<TextureAsset>| MaterialAsset {
+                roughness: 1.0,
+                double_sided,
+                ..MaterialAsset::default()
+            }
+        };
+        assert_eq!(
+            render(facing, &sides(false)),
+            [0, 0, 0],
+            "single-sided back face is culled"
+        );
+        let lit = render(facing, &sides(true))[0];
+        assert!(
+            lit > 150,
+            "back face lit as if it faced the light, got {lit}"
+        );
+
+        // A masked material takes the same pipelines.
+        let masked = render(facing, &|_| MaterialAsset {
+            roughness: 1.0,
+            alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+            double_sided: true,
+            ..MaterialAsset::default()
+        })[0];
+        assert!(masked > 150, "masked back face draws, got {masked}");
+
+        // The normal map bends the back face's normal in the tangent frame
+        // seen from that side. The turned quad's tangent is -X, so
+        // tangent-space (1, 0, 1) on the front leans to -X; mirrored to the
+        // back it leans to +X, toward a light from +X.
+        let texture = |rgba: [u8; 4]| TextureAsset {
+            size: [1, 1],
+            rgba8: rgba.to_vec(),
+            color_space: TextureColorSpace::Linear,
+            sampler: TextureSampler::default(),
+        };
+        let mapped = |rgba: Option<[u8; 4]>| {
+            move |textures: &mut Assets<TextureAsset>| MaterialAsset {
+                normal_texture: rgba.map(|rgba| textures.insert(texture(rgba))),
+                ..sides(true)(textures)
+            }
+        };
+        let grazing = Vector3::new(-1.0, 0.0, -1.0);
+        let flat = render(grazing, &mapped(None))[0];
+        let neutral = render(grazing, &mapped(Some([128, 128, 255, 255])))[0];
+        let tilted = render(grazing, &mapped(Some([218, 128, 218, 255])))[0];
+        assert!(
+            neutral.abs_diff(flat) <= 3,
+            "flat normal map keeps the back face lit: {neutral} vs {flat}"
+        );
+        assert!(
+            tilted > flat + 15,
+            "normal map {tilted} vs flat {flat} on the back face"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
+    )]
+    fn double_sided_casters_shadow_from_their_back_faces() {
+        if vulkano::VulkanLibrary::new().is_err() {
+            eprintln!("skipping: no Vulkan driver present");
+            return;
+        }
+        // The floor slab fills the view; the occluder quad at x = 5, outside
+        // the view, turns its back to the leaning light, whose shadow lands
+        // on the view center.
+        let mut scene = SlabScene::new(&[
+            (0.0, MaterialAsset::default()),
+            (0.0, MaterialAsset::default()),
+        ]);
+        scene.render_world.ambient_light = Some(crate::runtime::AmbientLight {
+            color: [0.0; 3],
+            intensity: 0.0,
+        });
+        scene.render_world.renderables[0].receive_shadows = true;
+        scene.render_world.renderables[1].cast_shadows = true;
+        turn_into_back_quad(&mut scene, 1, Vector3::new(5.0, 0.0, 1.0));
+        push_directional_light(
+            &mut scene,
+            Vector3::new(-5.0, 0.0, -1.0),
+            500_000.0,
+            true,
+        );
+        let occluder = scene.render_world.renderables[1].material;
+        let mut frame = |double_sided: bool| {
+            scene
+                .assets
+                .materials
+                .get_mut(occluder)
+                .unwrap()
+                .double_sided = double_sided;
+            scene.render_world.renderables_revision += 1;
+            scene.render_world.lights_revision += 1;
+            let before = scene.now();
+            scene
+                .render(before)
+                .then_signal_fence_and_flush()
+                .unwrap()
+                .wait(None)
+                .unwrap();
+            scene.center_pixel()[2]
+        };
+        let lit = frame(false);
+        assert!(lit > 150, "single-sided back face casts nothing, got {lit}");
+        let shadowed = frame(true);
+        assert!(shadowed < 30, "double-sided quad casts, got {shadowed}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
+    )]
+    fn blended_double_sided_back_faces_draw() {
+        if vulkano::VulkanLibrary::new().is_err() {
+            eprintln!("skipping: no Vulkan driver present");
+            return;
+        }
+        let glass = |double_sided| MaterialAsset {
+            model: MaterialModel::Unlit,
+            base_color: [1.0, 0.0, 0.0, 0.5],
+            alpha_mode: AlphaMode::Blend,
+            double_sided,
+            ..MaterialAsset::default()
+        };
+        let mut scene = SlabScene::new(&[(0.0, glass(false))]);
+        turn_into_back_quad(&mut scene, 0, Vector3::zeros());
+        let culled = render_pixel(&mut scene, [4, 4]);
+        assert_eq!(culled, [0, 0, 0], "single-sided glass is culled");
+        let handle = scene.render_world.renderables[0].material;
+        *scene.assets.materials.get_mut(handle).unwrap() = glass(true);
+        let [r, g, b] = render_pixel(&mut scene, [4, 4]);
+        assert!(r > 60 && g < 10 && b < 10, "half-clear red glass, got {r}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
+    )]
+    fn blended_double_sided_near_side_covers_far_side() {
+        if vulkano::VulkanLibrary::new().is_err() {
+            eprintln!("skipping: no Vulkan driver present");
+            return;
+        }
+        // One mesh: a red quad facing the camera, listed first, and a green
+        // one behind it facing away. Drawn in index order the far green
+        // side would blend over the near red one.
+        let quad = |z: f32, color: [f32; 4]| {
+            [[-2.0, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0]].map(|[x, y]| {
+                crate::assets::MeshVertex {
+                    position: [x, y, z],
+                    normal: [0.0, 0.0, z.signum()],
+                    color,
+                    ..crate::assets::MeshVertex::default()
+                }
+            })
+        };
+        let mut vertices = quad(0.5, [1.0, 0.0, 0.0, 1.0]).to_vec();
+        vertices.extend(quad(-0.5, [0.0, 1.0, 0.0, 1.0]));
+        let glass = MaterialAsset {
+            model: MaterialModel::Unlit,
+            base_color: [1.0, 1.0, 1.0, 0.5],
+            alpha_mode: AlphaMode::Blend,
+            double_sided: true,
+            ..MaterialAsset::default()
+        };
+        let mut scene = SlabScene::new(&[(0.0, glass)]);
+        let renderable = &mut scene.render_world.renderables[0];
+        renderable.mesh = scene.assets.meshes.insert(MeshAsset {
+            vertices,
+            indices: vec![0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6],
+        });
+        renderable.transform = crate::runtime::GlobalTransform::default();
+        let [r, g, _] = render_pixel(&mut scene, [4, 4]);
+        assert!(r > g + 20, "near red over far green, got r {r} g {g}");
     }
 
     #[test]
