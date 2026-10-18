@@ -4595,20 +4595,23 @@ fn run_process_echoing(
         })
     };
     let stdout = read(child.stdout.take().map(|pipe| Box::new(pipe) as _));
-    let stderr = match (echo, child.stderr.take()) {
-        (true, Some(pipe)) => std::thread::spawn(move || {
+    // A scenario's progress lines show even when the rest is kept quiet.
+    let stderr = match child.stderr.take() {
+        Some(pipe) => std::thread::spawn(move || {
             let mut text = String::new();
             let mut pipe = std::io::BufReader::new(pipe);
             let mut line = Vec::new();
             while pipe.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
                 let chunk = String::from_utf8_lossy(&line);
-                eprint!("{chunk}");
+                if echo || chunk.starts_with(crate::scenario::PROGRESS_PREFIX) {
+                    eprint!("{chunk}");
+                }
                 text.push_str(&chunk);
                 line.clear();
             }
             text
         }),
-        (_, pipe) => read(pipe.map(|pipe| Box::new(pipe) as _)),
+        None => read(None),
     };
     let mut timed_out = false;
     let status = loop {
@@ -4632,9 +4635,14 @@ fn run_process_echoing(
     })
 }
 
-/// Last `lines` lines of `text`, for failure messages.
+/// Last `lines` lines of `text`, for failure messages. Scenario progress
+/// lines are left out: they were already shown live, and they would push
+/// out the game's own last output.
 fn tail(text: &str, lines: usize) -> String {
-    let all: Vec<_> = text.lines().collect();
+    let all: Vec<_> = text
+        .lines()
+        .filter(|line| !line.starts_with(crate::scenario::PROGRESS_PREFIX))
+        .collect();
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
@@ -5957,6 +5965,19 @@ fn build_game(
     Ok((project.root, executable, build.duration))
 }
 
+/// The `logs` entry of a folder run for one step result: its tick and
+/// message, plus the values a `log` or `report` step read and a passed
+/// `within` check's `passed_at_tick`.
+fn folder_log_entry(step: &Value) -> Value {
+    let mut entry = json!({"tick": step["tick"], "message": step["message"]});
+    for key in ["actual", "passed_at_tick"] {
+        if !step[key].is_null() {
+            entry[key] = step[key].clone();
+        }
+    }
+    entry
+}
+
 /// Runs every `.json` scenario in `folder`, in name order, and fails when
 /// any of them fails. The game is cooked and built once, before the first
 /// scenario, and every scenario runs that build.
@@ -6019,11 +6040,14 @@ pub fn test_game_folder(
             .into_iter()
             .flatten()
             .filter(|step| {
-                step["message"].as_str().is_some_and(|message| {
-                    message.starts_with("log: ") || message.contains("; warning: ")
-                })
+                !step["passed_at_tick"].is_null()
+                    || step["message"].as_str().is_some_and(|message| {
+                        message.starts_with("log: ")
+                            || message.starts_with("report: ")
+                            || message.contains("; warning: ")
+                    })
             })
-            .map(|step| json!({"tick": step["tick"], "message": step["message"]}))
+            .map(folder_log_entry)
             .collect();
         let perf = &result.data["scenario"]["perf"];
         runs.push(json!({
@@ -7130,6 +7154,42 @@ mod shape_tests {
         assert_eq!(run.stderr, "one\ntwo");
         assert_eq!(run.stdout, "out\n");
         assert!(run.success);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn quiet_runs_keep_all_stderr_and_tails_skip_progress_lines() {
+        // Without echo, progress lines are still echoed (not checked here)
+        // and every line is kept; failure tails leave progress lines out.
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf '[rusting test] still on tick 0\\nloading region 3\\n' >&2",
+        ]);
+        let run = run_process_echoing(&mut command, None, false).unwrap();
+        assert_eq!(
+            run.stderr,
+            "[rusting test] still on tick 0\nloading region 3\n"
+        );
+        assert_eq!(tail(&run.stderr, 20), "loading region 3");
+        assert_eq!(tail("a\nb\nc", 2), "b\nc");
+    }
+
+    #[test]
+    fn folder_logs_carry_report_values_and_passed_at_tick() {
+        let report = json!({"tick": 4, "step": 1, "ok": true,
+            "message": "report: `counter:xp` is 5", "actual": {"counter:xp": 5}});
+        assert_eq!(
+            folder_log_entry(&report),
+            json!({"tick": 4, "message": "report: `counter:xp` is 5",
+                "actual": {"counter:xp": 5}})
+        );
+        let within = json!({"tick": 9, "step": 2, "ok": true,
+            "message": "door open", "passed_at_tick": 9});
+        assert_eq!(
+            folder_log_entry(&within),
+            json!({"tick": 9, "message": "door open", "passed_at_tick": 9})
+        );
     }
 
     #[test]

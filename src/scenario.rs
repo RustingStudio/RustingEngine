@@ -50,25 +50,66 @@ pub const DEFAULT_STALL_SECS: u64 = 60;
 pub(crate) static TICKS_FINISHED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Starts the lines a scenario run prints to stderr while it makes no
+/// progress. `rusting test` shows these lines even without `--stderr`.
+pub const PROGRESS_PREFIX: &str = "[rusting test] ";
+/// Quiet time before the first progress line, and between later ones.
+pub(crate) const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
 /// Polls `ticks_finished` every `poll` and returns its value once it has
-/// not changed for `limit`: the run is stuck after that many ticks.
+/// not changed for `limit` (never, when `None`): the run is stuck after
+/// that many ticks. While it waits, `quiet(finished, quiet_for)` runs each
+/// time another `every` passes without a finished tick.
 pub(crate) fn wait_for_stall(
-    limit: Duration,
+    limit: Option<Duration>,
     poll: Duration,
+    every: Duration,
     ticks_finished: impl Fn() -> u64,
+    mut quiet: impl FnMut(u64, Duration),
 ) -> u64 {
     let mut last = ticks_finished();
     let mut since = std::time::Instant::now();
+    let mut next = every;
     loop {
         std::thread::sleep(poll);
         let now = ticks_finished();
         if now != last {
             last = now;
             since = std::time::Instant::now();
-        } else if since.elapsed() >= limit {
+            next = every;
+            continue;
+        }
+        let quiet_for = since.elapsed();
+        if limit.is_some_and(|limit| quiet_for >= limit) {
             return last;
         }
+        if quiet_for >= next {
+            quiet(last, quiet_for);
+            next += every;
+        }
     }
+}
+
+/// Advice for a slow run: debug builds of heavy games are many times slower.
+fn release_hint() -> &'static str {
+    if cfg!(debug_assertions) {
+        "; this is a debug build, and `rusting test --release` runs heavy games many times faster"
+    } else {
+        ""
+    }
+}
+
+/// The stderr line a run prints after `quiet_for` without finishing a tick.
+pub(crate) fn progress_message(
+    name: &str,
+    finished: u64,
+    quiet_for: Duration,
+) -> String {
+    format!(
+        "{PROGRESS_PREFIX}scenario `{name}`: still on tick {finished} after {} s{}",
+        quiet_for.as_secs(),
+        release_hint()
+    )
 }
 
 /// The failure a stalled run reports after `finished` ticks.
@@ -78,8 +119,9 @@ pub(crate) fn stall_message(limit: Duration, finished: u64) -> String {
         ticks => format!("the last finished tick is {}", ticks - 1),
     };
     format!(
-        "no tick finished in {} s; {last}. Look for a deadlock (a Mutex locked twice) or an endless loop in game code; raise the limit with {STALL_SECS_ENV}",
-        limit.as_secs()
+        "no tick finished in {} s; {last}. Look for a deadlock (a Mutex locked twice) or an endless loop in game code; raise the limit with {STALL_SECS_ENV}{}",
+        limit.as_secs(),
+        release_hint()
     )
 }
 
@@ -1121,6 +1163,11 @@ pub enum StepAction {
     /// Records one value of an entity's scene form in the report, on every
     /// tick through `until`. Never fails; use it to debug a scenario.
     Log(LoggedValue),
+    /// Records several values at once, each `"<entity><JSON pointer>"`
+    /// (`"Player/transform/position"`) or `"counter:<name>"`, as one result
+    /// whose `actual` maps each to its value, `null` when missing. Never
+    /// fails; repeats through `until` like `log`.
+    Report(Vec<String>),
 }
 
 /// A `click` target: a label, or `{"text": "-", "index": 2}` /
@@ -1329,6 +1376,11 @@ pub struct Expectation {
     /// Counter name, in place of `entity` and `path`: checks its value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counter: Option<String>,
+    /// Text in place of `entity` and `path`: passes when a text the last
+    /// UI frame drew (an egui label or button, painted text) contains it,
+    /// or with `"exists": false` when none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_text: Option<String>,
     /// JSON pointer, for example `/transform/position/1`. Empty for the
     /// whole entity.
     #[serde(default)]
@@ -1472,17 +1524,22 @@ impl Scenario {
             if step.within.is_some() && !repeatable
                 || step.until.is_some()
                     && !repeatable
-                    && !matches!(step.action, StepAction::Log(_))
+                    && !matches!(
+                        step.action,
+                        StepAction::Log(_) | StepAction::Report(_)
+                    )
             {
                 return fail(
-                    "only expect and log steps accept until or within",
+                    "only expect, log and report steps accept until or within",
                 );
             }
             if step.until.is_some() && step.within.is_some() {
                 return fail("until and within cannot both be set");
             }
             let target = match &step.action {
-                StepAction::Expect(e) => Some((&e.entity, &e.counter)),
+                StepAction::Expect(e) if e.ui_text.is_none() => {
+                    Some((&e.entity, &e.counter))
+                }
                 StepAction::Set(e) => Some((&e.entity, &e.counter)),
                 StepAction::Log(e) => Some((&e.entity, &e.counter)),
                 _ => None,
@@ -1493,6 +1550,35 @@ impl Scenario {
                 }
             }
             match &step.action {
+                StepAction::Expect(Expectation {
+                    ui_text: Some(text),
+                    entity,
+                    counter,
+                    path,
+                    equals,
+                    not_equals,
+                    greater_than,
+                    less_than,
+                    finite,
+                    ..
+                }) => {
+                    if text.trim().is_empty() {
+                        return fail("ui_text needs some text");
+                    }
+                    if !entity.is_empty()
+                        || counter.is_some()
+                        || !path.is_empty()
+                        || equals.is_some()
+                        || not_equals.is_some()
+                        || greater_than.is_some()
+                        || less_than.is_some()
+                        || *finite
+                    {
+                        return fail(
+                            "ui_text takes only exists, not entity, counter, path or a comparison",
+                        );
+                    }
+                }
                 StepAction::Expect(expect)
                     if expect.equals.is_none()
                         && expect.not_equals.is_none()
@@ -1540,10 +1626,21 @@ impl Scenario {
                 {
                     return fail("expect_events needs at_least or at_most")
                 }
+                StepAction::Report(values)
+                    if values.is_empty()
+                        || values.iter().any(|v| v.trim().is_empty()) =>
+                {
+                    return fail("report needs one or more value names")
+                }
                 _ => {}
             }
         }
         for (index, invariant) in self.invariants.iter().enumerate() {
+            if invariant.ui_text.is_some() {
+                return Err(format!(
+                    "invariant {index}: ui_text works only in expect steps"
+                ));
+            }
             if invariant.entity.is_empty() == invariant.counter.is_none() {
                 return Err(format!(
                     "invariant {index}: give either entity or counter"
@@ -1577,9 +1674,14 @@ pub struct StepResult {
     pub step: usize,
     pub ok: bool,
     pub message: String,
-    /// The value a failed check saw.
+    /// The value a failed check saw, or the values a `log` or `report`
+    /// step read.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub actual: Value,
+    /// For a passed `within` check: the first tick the check held, for
+    /// measuring how long something took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed_at_tick: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -2011,6 +2113,7 @@ pub fn run_scenario(
             ok: false,
             message,
             actual: Value::Null,
+            passed_at_tick: None,
         });
         return report;
     }
@@ -2041,6 +2144,7 @@ pub fn run_scenario(
                     ok: false,
                     message,
                     actual: Value::Null,
+                    passed_at_tick: None,
                 });
                 return report;
             }
@@ -2059,6 +2163,7 @@ pub fn run_scenario(
             ok: false,
             message,
             actual: Value::Null,
+            passed_at_tick: None,
         });
         return report;
     }
@@ -2107,6 +2212,7 @@ pub fn run_scenario(
             ok: false,
             message: format!("gpu: no Vulkan device: {error}"),
             actual: Value::Null,
+            passed_at_tick: None,
         });
         report.first_failure = report.steps.first().cloned();
         return report;
@@ -2253,6 +2359,7 @@ pub fn run_scenario(
                 ok: !failed,
                 message: result.unwrap_or_else(|error| error),
                 actual: Value::Null,
+                passed_at_tick: None,
             });
             if failed && !scenario.keep_going {
                 break 'ticks;
@@ -2267,6 +2374,7 @@ pub fn run_scenario(
                     ok: false,
                     message,
                     actual: Value::Null,
+                    passed_at_tick: None,
                 });
                 break 'ticks;
             }
@@ -2317,6 +2425,7 @@ pub fn run_scenario(
                 ok: false,
                 message: format!("game update failed: {error}"),
                 actual: Value::Null,
+                passed_at_tick: None,
             });
             break;
         }
@@ -2387,6 +2496,7 @@ pub fn run_scenario(
                     ok: false,
                     message: format!("invariant {index}: {message}"),
                     actual,
+                    passed_at_tick: None,
                 });
                 if !scenario.keep_going {
                     break 'ticks;
@@ -2399,7 +2509,14 @@ pub fn run_scenario(
                 continue;
             }
             let outcome = match &step.action {
-                StepAction::Expect(expect) => check_value(world, expect),
+                StepAction::Expect(expect) => match &expect.ui_text {
+                    Some(text) => check_ui_text(
+                        world,
+                        text,
+                        expect.exists.unwrap_or(true),
+                    ),
+                    None => check_value(world, expect),
+                },
                 StepAction::ExpectEvents(expect) => {
                     check_events(world, expect, &events)
                 }
@@ -2499,34 +2616,35 @@ pub fn run_scenario(
                     None => unreachable!("pixel checks open a renderer"),
                 },
                 StepAction::Log(logged) => {
-                    let subject =
-                        format!("`{}` {}", logged.entity, logged.path);
                     let (actual, message) =
-                        match reflected(world, &logged.entity) {
-                            Err(error) => (
-                                Value::Null,
-                                format!("log: {subject}: {error}"),
-                            ),
-                            Ok(state) => match state.pointer(&logged.path) {
-                                Some(value) => (
-                                    value.clone(),
-                                    format!("log: {subject} is {value}"),
-                                ),
-                                None => (
-                                    Value::Null,
-                                    format!(
-                                        "log: {subject} does not exist{}",
-                                        near_paths(&state, &logged.path)
-                                    ),
-                                ),
-                            },
-                        };
+                        read_value(world, &logged.entity, &logged.path);
                     report.steps.push(StepResult {
                         tick,
                         step: index,
                         ok: true,
-                        message,
+                        message: format!("log: {message}"),
                         actual,
+                        passed_at_tick: None,
+                    });
+                    continue;
+                }
+                StepAction::Report(names) => {
+                    let mut values = serde_json::Map::new();
+                    let mut messages = Vec::new();
+                    for name in names {
+                        let (entity, path) = report_target(name);
+                        let (value, message) =
+                            read_value(world, &entity, &path);
+                        values.insert(name.clone(), value);
+                        messages.push(message);
+                    }
+                    report.steps.push(StepResult {
+                        tick,
+                        step: index,
+                        ok: true,
+                        message: format!("report: {}", messages.join("; ")),
+                        actual: Value::Object(values),
+                        passed_at_tick: None,
                     });
                     continue;
                 }
@@ -2556,6 +2674,7 @@ pub fn run_scenario(
                 ok,
                 message,
                 actual,
+                passed_at_tick: (step.within.is_some() && ok).then_some(tick),
             };
             if step.within.is_some() && !ok && tick < last {
                 continue;
@@ -2593,6 +2712,7 @@ pub fn run_scenario(
                         ok,
                         message,
                         actual,
+                        passed_at_tick: None,
                     });
                 } else if is_check(&step.action) {
                     report.steps.push(StepResult {
@@ -2603,6 +2723,7 @@ pub fn run_scenario(
                             "the game quit at tick {tick}, before this step"
                         ),
                         actual: Value::Null,
+                        passed_at_tick: None,
                     });
                 }
             }
@@ -2637,6 +2758,7 @@ pub fn run_scenario(
                 ok: false,
                 message: format!("contact sheet: {error}"),
                 actual: Value::Null,
+                passed_at_tick: None,
             }),
         }
     }
@@ -2650,6 +2772,7 @@ pub fn run_scenario(
                 ok: false,
                 message: format!("audio_out: {error}"),
                 actual: Value::Null,
+                passed_at_tick: None,
             }),
         }
     }
@@ -2670,6 +2793,7 @@ pub fn run_scenario(
             ok,
             message,
             actual,
+            passed_at_tick: None,
         });
     }
     let render = match capture.as_mut() {
@@ -2711,6 +2835,7 @@ pub fn run_scenario(
                         .join(", ")
                 ),
                 actual: explored.clone(),
+                passed_at_tick: None,
             });
         }
         report.explore = explored;
@@ -2723,6 +2848,7 @@ pub fn run_scenario(
                 ok: false,
                 message: format!("budget: {message}"),
                 actual: serde_json::to_value(&report.perf).unwrap_or_default(),
+                passed_at_tick: None,
             });
         }
     }
@@ -3128,7 +3254,9 @@ fn inputs_at(scenario: &Scenario, tick: u32) -> String {
         .steps
         .iter()
         .filter(|step| step.tick == tick && !is_check(&step.action))
-        .filter(|step| !matches!(step.action, StepAction::Log(_)))
+        .filter(|step| {
+            !matches!(step.action, StepAction::Log(_) | StepAction::Report(_))
+        })
         .filter_map(|step| serde_json::to_value(&step.action).ok())
         .map(|action| action.to_string())
         .collect();
@@ -3577,8 +3705,83 @@ fn near_paths(state: &Value, path: &str) -> String {
     format!("; did you mean {}", paths[..paths.len().min(3)].join(", "))
 }
 
+/// The value at `path` in `entity`'s scene form, `null` when either is
+/// missing, with a line saying what was read, for `log` and `report`.
+fn read_value(world: &mut World, entity: &str, path: &str) -> (Value, String) {
+    let subject = format!("`{entity}` {path}");
+    match reflected(world, entity) {
+        Err(error) => (Value::Null, format!("{subject}: {error}")),
+        Ok(state) => match state.pointer(path) {
+            Some(value) => (value.clone(), format!("{subject} is {value}")),
+            None => (
+                Value::Null,
+                format!("{subject} does not exist{}", near_paths(&state, path)),
+            ),
+        },
+    }
+}
+
+/// The entity and path a `report` name reads: the name up to its first
+/// `/`, and the rest as a JSON pointer. `counter:<name>` alone reads the
+/// counter's value.
+fn report_target(name: &str) -> (String, String) {
+    let name = name.trim();
+    match name.find('/') {
+        Some(at) => (name[..at].to_owned(), name[at..].to_owned()),
+        None if name.starts_with(COUNTER_PREFIX) => {
+            (name.to_owned(), COUNTER_VALUE.to_owned())
+        }
+        None => (name.to_owned(), String::new()),
+    }
+}
+
 fn check_value(world: &mut World, expect: &Expectation) -> Check {
     check_state(expect, reflected(world, &expect.entity))
+}
+
+/// An `expect` with `ui_text`: whether a text the last UI frame drew
+/// contains `wanted` is `shown`. A failure lists the drawn texts.
+fn check_ui_text(world: &World, wanted: &str, shown: bool) -> Check {
+    #[cfg(feature = "ui")]
+    {
+        let wanted = wanted.trim();
+        let ui = world
+            .get_resource::<crate::runtime::RuntimeUi>()
+            .ok_or_else(|| {
+                ("this build has no runtime UI".into(), Value::Null)
+            })?;
+        let texts: Vec<&str> = ui.texts().collect();
+        let found = texts.iter().any(|text| text.contains(wanted));
+        if found == shown {
+            let state = if found { "is" } else { "is not" };
+            return Ok(format!("UI text `{wanted}` {state} on screen"));
+        }
+        let state = if found { "is still" } else { "is not" };
+        let drawn: Vec<String> = texts
+            .iter()
+            .take(40)
+            .map(|text| format!("`{text}`"))
+            .collect();
+        let drawn = if drawn.is_empty() {
+            "nothing".into()
+        } else {
+            drawn.join(", ")
+        };
+        Err((
+            format!(
+                "UI text `{wanted}` {state} on screen; the last frame drew: {drawn}"
+            ),
+            json!(texts),
+        ))
+    }
+    #[cfg(not(feature = "ui"))]
+    {
+        let _ = (world, wanted, shown);
+        Err((
+            "ui_text needs the engine's `ui` feature".into(),
+            Value::Null,
+        ))
+    }
 }
 
 /// [`check_value`] on the entity's scene form, already read.
@@ -3759,30 +3962,67 @@ mod tests {
 
     #[test]
     fn a_stalled_run_reports_its_last_finished_tick() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::sync::Arc;
-        let ticks = Arc::new(AtomicU64::new(0));
-        let worker = Arc::clone(&ticks);
-        // Ten ticks finish, then the game hangs.
-        let game = std::thread::spawn(move || {
-            for _ in 0..10 {
-                worker.fetch_add(1, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
+        // A tick finishes on each of the first ten polls, then the game
+        // hangs. Counting polls, not time, keeps this right on a busy host.
+        let polls = std::cell::Cell::new(0_u64);
+        let mut notices = Vec::new();
         let finished = wait_for_stall(
-            Duration::from_millis(150),
+            Some(Duration::from_millis(400)),
             Duration::from_millis(10),
-            || ticks.load(Ordering::Relaxed),
+            Duration::from_millis(20),
+            || {
+                polls.set(polls.get() + 1);
+                polls.get().min(10)
+            },
+            |finished, quiet_for| notices.push((finished, quiet_for)),
         );
-        game.join().unwrap();
         assert_eq!(finished, 10);
+        assert!(!notices.is_empty(), "a quiet run prints progress lines");
+        assert!(notices.iter().all(|(ticks, quiet_for)| {
+            *ticks == 10
+                && *quiet_for >= Duration::from_millis(20)
+                && *quiet_for < Duration::from_millis(400)
+        }));
+        assert!(notices.windows(2).all(|pair| pair[0].1 < pair[1].1));
+        let line = progress_message("w3", 0, Duration::from_secs(5));
+        assert!(
+            line.starts_with(
+                "[rusting test] scenario `w3`: still on tick 0 after 5 s"
+            ),
+            "{line}"
+        );
+        assert_eq!(line.contains("--release"), cfg!(debug_assertions));
         let message = stall_message(Duration::from_secs(60), finished);
         assert!(message.starts_with("no tick finished in 60 s"), "{message}");
         assert!(message.contains("last finished tick is 9"), "{message}");
         assert!(message.contains(STALL_SECS_ENV), "{message}");
         assert!(stall_message(Duration::from_secs(60), 0)
             .contains("tick 0 never finished"));
+    }
+
+    #[test]
+    fn a_run_with_no_stall_limit_keeps_printing_progress() {
+        // RUSTING_TEST_STALL_SECS=0: never fails, still reports. The loop
+        // only ends here because the third notice unwinds out of it.
+        struct Stop;
+        let mut notices = 0;
+        let stopped =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                wait_for_stall(
+                    None,
+                    Duration::from_millis(5),
+                    Duration::from_millis(10),
+                    || 0,
+                    |_, _| {
+                        notices += 1;
+                        if notices == 3 {
+                            std::panic::resume_unwind(Box::new(Stop));
+                        }
+                    },
+                )
+            }));
+        assert!(stopped.is_err_and(|payload| payload.is::<Stop>()));
+        assert_eq!(notices, 3);
     }
     #[test]
     fn set_reaches_built_in_components() {
@@ -6044,6 +6284,85 @@ mod tests {
         assert!(message.contains("no UI text `Load`"), "{message}");
     }
 
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_text_expects_check_labels_on_screen_and_their_absence() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let built = Arc::new(AtomicBool::new(false));
+        let game_built = Arc::clone(&built);
+        let mut app = game();
+        app.add_system(ScheduleStage::Update, move |world: &mut World| {
+            let context = world
+                .resource::<crate::runtime::RuntimeUi>()
+                .context()
+                .clone();
+            egui::CentralPanel::default().show(&context, |ui| {
+                if game_built.load(Ordering::Relaxed) {
+                    ui.label("Planks: ready");
+                } else {
+                    ui.label("Planks (needs Workbench)");
+                    if ui.button("Build Workbench").clicked() {
+                        game_built.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        });
+        let report = run_scenario(
+            &mut app,
+            &scenario(
+                12,
+                json!([
+                    {"tick": 2, "expect": {"ui_text": "needs Workbench"}},
+                    {"tick": 2, "expect": {"ui_text": "ready", "exists": false}},
+                    {"tick": 3, "click": "Build Workbench"},
+                    {"tick": 3, "within": 10, "expect": {"ui_text": "needs Workbench", "exists": false}},
+                    {"tick": 11, "expect": {"ui_text": "Planks: ready"}},
+                    {"tick": 12, "expect": {"ui_text": "Workbench"}},
+                ]),
+            ),
+            Path::new("."),
+        );
+        let failure = report.first_failure.as_ref().expect("tick 12 fails");
+        assert_eq!(failure.tick, 12, "{report:#?}");
+        assert!(
+            failure
+                .message
+                .contains("UI text `Workbench` is not on screen")
+                && failure.message.contains("`Planks: ready`"),
+            "{failure:?}"
+        );
+        assert_eq!(failure.actual, json!(["Planks: ready"]), "{failure:?}");
+        assert_eq!(report.steps.iter().filter(|step| step.ok).count(), 5);
+        let gone = report
+            .steps
+            .iter()
+            .find(|step| step.step == 3)
+            .expect("the within step passed");
+        assert!(gone.passed_at_tick.is_some_and(|tick| tick > 3), "{gone:?}");
+
+        let still = run(&scenario(
+            3,
+            json!([{"tick": 2, "expect": {"ui_text": "Ghost", "exists": false}}]),
+        ));
+        assert!(still.passed, "{still:#?}");
+        for (step, error) in [
+            (json!({"ui_text": " "}), "ui_text needs some text"),
+            (
+                json!({"ui_text": "Hi", "entity": "Cube"}),
+                "ui_text takes only exists",
+            ),
+            (
+                json!({"ui_text": "Hi", "equals": 1}),
+                "ui_text takes only exists",
+            ),
+        ] {
+            let bad = scenario(3, json!([{"tick": 1, "expect": step}]));
+            let message = bad.validate().unwrap_err();
+            assert!(message.contains(error), "{message}");
+        }
+    }
+
     #[test]
     fn mouse_motion_steps_reach_the_tick_they_name() {
         let mut app = game();
@@ -6314,10 +6633,23 @@ mod tests {
         assert!(report.passed, "{report:#?}");
         let pass = &report.steps[0];
         assert!(pass.tick > 5 && pass.tick < 60, "{pass:?}");
+        assert_eq!(pass.passed_at_tick, Some(pass.tick));
+        let json = serde_json::to_value(pass).unwrap();
+        assert_eq!(json["passed_at_tick"], pass.tick);
+        // Only a passed `within` check carries it.
+        let plain = run(&scenario(
+            1,
+            json!([{"tick": 1, "expect": {
+            "entity": "Cube", "path": "/transform/position/1", "less_than": 9.0}}]),
+        ));
+        let plain = serde_json::to_value(&plain.steps[0]).unwrap();
+        assert!(plain.get("passed_at_tick").is_none(), "{plain}");
 
         let report = falls(3);
         assert!(!report.passed);
-        assert_eq!(report.first_failure.unwrap().tick, 3);
+        let failure = report.first_failure.unwrap();
+        assert_eq!(failure.tick, 3);
+        assert_eq!(failure.passed_at_tick, None);
     }
 
     #[test]
@@ -6337,6 +6669,48 @@ mod tests {
         assert_eq!(report.steps[4].actual, Value::Null);
         assert!(report.steps[4].message.contains("Ghost"), "{report:#?}");
         assert!(!report.steps[4].message.contains(" is null"));
+    }
+
+    #[test]
+    fn report_steps_record_several_values_and_never_fail() {
+        let mut app = game();
+        app.world_mut().spawn((
+            SceneId(Uuid::new_v4()),
+            crate::runtime::Counter {
+                name: "coins".into(),
+                value: 3,
+                ..Default::default()
+            },
+        ));
+        let report = run_scenario(
+            &mut app,
+            &scenario(
+                4,
+                json!([{"tick": 2, "until": 3, "report": [
+                    "counter:coins",
+                    "Cube/transform/position/1",
+                    "Ghost/transform",
+                    "Cube/components/nope",
+                ]}]),
+            ),
+            Path::new("."),
+        );
+        assert!(report.passed, "{report:#?}");
+        let ticks: Vec<_> = report.steps.iter().map(|step| step.tick).collect();
+        assert_eq!(ticks, [2, 3]);
+        let values = &report.steps[1].actual;
+        assert_eq!(values["counter:coins"], 3, "{values}");
+        assert!(values["Cube/transform/position/1"].as_f64().unwrap() < 3.0);
+        assert_eq!(values["Ghost/transform"], Value::Null);
+        assert_eq!(values["Cube/components/nope"], Value::Null);
+        assert_eq!(values.as_object().unwrap().len(), 4);
+        let message = &report.steps[1].message;
+        assert!(message.starts_with("report: "), "{message}");
+        assert!(message.contains("Ghost"), "{message}");
+
+        let empty = run(&scenario(1, json!([{"tick": 1, "report": []}])));
+        let message = empty.first_failure.unwrap().message;
+        assert!(message.contains("report needs"), "{message}");
     }
 
     #[test]

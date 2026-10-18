@@ -112,6 +112,12 @@ impl RuntimeUi {
         self.find_text_where(label, false, None)
     }
 
+    /// Every text the last pass drew (labels, buttons, painted text),
+    /// without surrounding spaces, topmost last.
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        self.texts.iter().map(|(text, _)| text.trim())
+    }
+
     /// Like [`Self::find_text`], but `prefix` matches texts that start with
     /// `label`, and `index` picks the nth match (0-based) in reading order:
     /// top to bottom, then left to right. Copies of a text drawn within

@@ -574,7 +574,9 @@ add the `mod` line and call it reports to `src/main.rs` (`rusting recipe list`).
   "exists", "contains"}` in the user data folder, checked even after a
   quit), `restart`, `expect_quit`,
   `left_stick` / `right_stick` (`[x, y]` gamepad tilt), `focus` (`false`
-  is alt-tab: held inputs release), `set`, `expect`,
+  is alt-tab: held inputs release), `set`, `expect` (`{"ui_text":
+  "needs Workbench"}` passes when a drawn egui label or button contains
+  that text; add `"exists": false` for its absence),
   `expect_events`, `expect_screen` (`on_screen`, `occluded`, `inside`,
   `min_share`, optional `camera`), `expect_pixels` (`region` fractions,
   `mean_min`/`mean_max` `[r, g, b]` 0..255, `stddev_min`/`stddev_max`,
@@ -584,8 +586,13 @@ add the `mod` line and call it reports to `src/main.rs` (`rusting recipe list`).
   (`[x, y]` as fractions of the view, `[0.5, 0.5]` is the center), `log`
   (`{"entity", "path"}`; records the value, with `until` on every tick,
   and never fails: use it instead of `eprintln!` to debug a scenario;
-  plain `rusting test` prints each logged value as `tick N: ...`). A
+  plain `rusting test` prints each logged value as `tick N: ...`),
+  `report` (`["counter:xp", "Player/transform/position"]`: several values
+  in one result's `actual`, `null` when missing; never fails). A
   failed scenario also prints the last 20 lines of the game's stderr.
+- Heavy games (big generated worlds) run scenarios many times faster with
+  `rusting test --release`. A run that finishes no tick for 5 s prints
+  `[rusting test] ... still on tick N` to stderr.
 - Each scenario runs with an empty user data folder; top-level `files`
   copies save fixtures into it. Menus, saves and rebinding:
   `rusting docs show guide/menus-and-ui`.
