@@ -6006,7 +6006,8 @@ pub fn run_project<P: Plugin>(
 /// With [`crate::project::STATE_HASH_OUT_ENV`] set, writes the run's
 /// [`crate::runtime::StateHashReport`] to that file. With
 /// [`crate::project::FINAL_SCENE_OUT_ENV`] set, saves the scene as it stands
-/// after the last tick to that file.
+/// after the last tick to that file. With [`crate::project::REALTIME_ENV`]
+/// set, runs one tick per fixed step of real time, as a played game does.
 ///
 /// # Arguments
 /// * `scene_path` - Path to cooked `.rscene.bin` data.
@@ -6017,8 +6018,9 @@ pub fn run_project_headless<P: Plugin>(
     plugin: P,
     ticks: u32,
 ) -> Result<(), Box<dyn Error>> {
+    let realtime = std::env::var_os(crate::project::REALTIME_ENV).is_some();
     let (mut runtime, report, elapsed) =
-        simulate_timed(scene_path.into(), plugin, ticks)?;
+        simulate_timed(scene_path.into(), plugin, ticks, realtime)?;
     eprintln!(
         "{} {:.3}",
         crate::project::TICK_TIME_MARKER,
@@ -6145,16 +6147,18 @@ pub fn simulate_project_headless<P: Plugin>(
     ticks: u32,
 ) -> Result<(App, crate::runtime::StateHashReport), Box<dyn Error>> {
     let (runtime, report, _) =
-        simulate_timed(scene_path.into(), plugin, ticks)?;
+        simulate_timed(scene_path.into(), plugin, ticks, false)?;
     Ok((runtime, report))
 }
 
 /// [`simulate_project_headless`] plus the wall time of the tick loop alone,
-/// without the scene load.
+/// without the scene load. `realtime` starts tick `n` no sooner than `n`
+/// fixed steps after the first.
 fn simulate_timed<P: Plugin>(
     scene_path: PathBuf,
     plugin: P,
     ticks: u32,
+    realtime: bool,
 ) -> Result<
     (App, crate::runtime::StateHashReport, std::time::Duration),
     Box<dyn Error>,
@@ -6175,7 +6179,11 @@ fn simulate_timed<P: Plugin>(
     let delta = runtime.world().resource::<FrameTime>().fixed_delta;
     let mut hashes = Vec::with_capacity(ticks as usize);
     let start = Instant::now();
-    for _ in 0..ticks {
+    for tick in 0..ticks {
+        if realtime {
+            let due = start + delta * tick;
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
         runtime.update(delta)?;
         // As the windowed loop does, so a press game code injects is
         // "just pressed" for one update only.
@@ -7319,6 +7327,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(runtime.world().resource::<ProjectFolder>().0, directory);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_realtime_headless_run_paces_ticks_to_the_fixed_step() {
+        let directory = std::env::temp_dir()
+            .join(format!("rusting-realtime-{}", uuid::Uuid::new_v4()));
+        let source = directory.join("main.rscene");
+        let cooked = directory.join("build/main.rscene.bin");
+        std::fs::create_dir_all(directory.join("build")).unwrap();
+        let mut editor = App::new();
+        editor.add_plugin(AssetPlugin).unwrap();
+        crate::runtime::save_scene(editor.world_mut(), &source, "main")
+            .unwrap();
+        crate::runtime::cook_scene(&source, &cooked).unwrap();
+        fn idle(_: &mut GameScene<'_>, _: &FrameTime) {}
+        let plugin = SimpleGamePlugin {
+            update: idle,
+            tick: None,
+            components: None,
+        };
+        let (runtime, _, elapsed) =
+            simulate_timed(cooked, plugin, 6, true).unwrap();
+        let delta = runtime.world().resource::<FrameTime>().fixed_delta;
+        // Tick 5 starts no sooner than five fixed steps after tick 0.
+        assert!(elapsed >= delta * 5, "{elapsed:?} < 5 x {delta:?}");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

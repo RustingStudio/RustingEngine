@@ -5394,6 +5394,12 @@ pub struct RunOptions {
     pub release: bool,
     /// Run this many ticks without a window, then exit.
     pub headless_ticks: Option<u32>,
+    /// Where a `headless_ticks` run saves its end state (`--out`), relative
+    /// to the caller's folder; `None` is `build/final.rscene`.
+    pub out: Option<PathBuf>,
+    /// Pace a `headless_ticks` run to one tick per fixed step of real time
+    /// (`--realtime`) instead of running as fast as the CPU allows.
+    pub realtime: bool,
     /// Stop a game still running after this long. Reaching it is not a
     /// failure: the game ran without crashing until then.
     pub timeout: Option<Duration>,
@@ -5633,6 +5639,15 @@ fn run_game_project_once(root: &Path, options: RunOptions) -> CliResult {
             None,
         );
     }
+    if (options.out.is_some() || options.realtime)
+        && options.headless_ticks.is_none()
+    {
+        return CliResult::failure(
+            "CLI_USAGE",
+            "--out and --realtime apply to a --ticks run; add --ticks N",
+            None,
+        );
+    }
     if let Some(replay) = &options.replay {
         if headless {
             return CliResult::failure(
@@ -5690,11 +5705,17 @@ fn run_game_project_once(root: &Path, options: RunOptions) -> CliResult {
     if let Some(scene) = &options.scene {
         game.env("RUSTING_SCENE_PATH", scene);
     }
-    let final_scene = root.join("build/final.rscene");
+    let final_scene = final_scene_path(&root, options.out.as_deref());
     if let Some(ticks) = options.headless_ticks {
         let _ = std::fs::remove_file(&final_scene);
+        if let Some(parent) = final_scene.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         game.env(crate::project::HEADLESS_TICKS_ENV, ticks.to_string())
             .env(crate::project::FINAL_SCENE_OUT_ENV, &final_scene);
+        if options.realtime {
+            game.env(crate::project::REALTIME_ENV, "1");
+        }
     }
     if options.server {
         game.env(crate::project::SERVER_ENV, "1");
@@ -5876,6 +5897,15 @@ fn run_game_project_once(root: &Path, options: RunOptions) -> CliResult {
     };
     result.diagnostics.extend(asset_warnings);
     result
+}
+
+/// Where a `--ticks` run saves its end state: `out` made absolute, since
+/// the game runs in the project folder, or `build/final.rscene` there.
+fn final_scene_path(root: &Path, out: Option<&Path>) -> PathBuf {
+    match out {
+        Some(out) => std::path::absolute(out).unwrap_or(out.to_path_buf()),
+        None => root.join("build/final.rscene"),
+    }
 }
 
 /// Cooks the main scene and builds the game. Returns the project folder,
@@ -7464,6 +7494,21 @@ mod hint_tests {
 
     use super::*;
     use crate::project::create_project_from;
+
+    #[test]
+    fn a_ticks_run_saves_to_out_or_build_final() {
+        let root = Path::new("/game");
+        assert_eq!(
+            final_scene_path(root, None),
+            Path::new("/game/build/final.rscene")
+        );
+        assert_eq!(
+            final_scene_path(root, Some(Path::new("/tmp/a.rscene"))),
+            Path::new("/tmp/a.rscene")
+        );
+        let relative = final_scene_path(root, Some(Path::new("a.rscene")));
+        assert_eq!(relative, std::env::current_dir().unwrap().join("a.rscene"));
+    }
 
     #[test]
     fn rustc_errors_get_the_engine_pattern_that_fixes_them() {

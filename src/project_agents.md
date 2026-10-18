@@ -54,7 +54,8 @@ command takes `--json` for output a program can read.
    checklist in `rusting docs show guide/look-and-feel` (lighting, palette,
    HUD, shapes, free CC0 models with `rusting scene add-model`).
 7. `rusting run` opens the game window. `--ticks N` runs it headless and
-   saves the end state to `build/final.rscene`; inspect it with
+   saves the end state to `build/final.rscene` (`--out FILE` picks
+   another file, `--realtime` paces the ticks to real time); inspect it with
    `rusting scene query build/final.rscene --json`. Game output (`eprintln!`)
    is in the `--json` result under `game.stderr`; `--stderr` on `run` or
    `test` also prints it while the game runs.

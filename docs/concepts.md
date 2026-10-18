@@ -526,7 +526,11 @@ so a game that uses actions is testable without a keyboard. See
 
 ## Tests you can run without a screen
 
-- `rusting run <project> --ticks N` runs the game headless for N ticks.
+- `rusting run <project> --ticks N` runs the game headless for N ticks and
+  saves the end state to `build/final.rscene`; `--out FILE` saves it
+  elsewhere, so two headless clients of one server keep separate files, and
+  `--realtime` runs one tick per fixed step of real time, as a played game
+  does, instead of as fast as the CPU allows.
 - `rusting test <project> <scenario.json>` presses actions at fixed ticks and
   checks scene values, collision events, and screenshots.
   `rusting test <project>` runs every scenario in `tests/` and saves the

@@ -83,6 +83,11 @@ pub const FINAL_SCENE_OUT_ENV: &str = "RUSTING_FINAL_SCENE_OUT";
 /// `Replay` of the session as JSON when it exits.
 pub const REPLAY_OUT_ENV: &str = "RUSTING_REPLAY_OUT";
 
+/// Environment variable that paces a [`HEADLESS_TICKS_ENV`] run to one
+/// tick per fixed step of real time, from `rusting run --ticks N
+/// --realtime`.
+pub const REALTIME_ENV: &str = "RUSTING_REALTIME";
+
 /// Environment variable with the [`crate::runtime::RandomSeed`] a game run
 /// starts with, from `rusting run --seed`. It wins over the `seed` in
 /// `project.json`; a scenario's `seed` and a replay's recorded seed still
