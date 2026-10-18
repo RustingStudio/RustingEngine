@@ -604,8 +604,9 @@ const API_SOURCE: &str = concat!(
 /// Modules whose public items get `api/` pages: `api/<module>` lists them,
 /// each type gets a page with its fields and methods, and each free
 /// function, constant and type alias a page of its own.
-const API_MODULES: [(&str, &str); 5] = [
+const API_MODULES: [(&str, &str); 6] = [
     ("net", include_str!("net.rs")),
+    ("net::limit", include_str!("net/limit.rs")),
     ("net::predict", include_str!("net/predict.rs")),
     ("net::input", include_str!("net/input.rs")),
     ("net::interpolate", include_str!("net/interpolate.rs")),
@@ -1453,6 +1454,11 @@ mod tests {
             ),
             ("api/Predicted", "Marks the one object"),
             ("api/Smoothing::correct", "Duration::ZERO"),
+            ("api/Prediction", "- Prediction::rebase: Moves the object"),
+            ("api/Prediction", "- Prediction::is_stale: Whether"),
+            ("api/Smoothing", "- Smoothing::teleport: Drops what"),
+            ("api/RateLimit", "- RateLimit::allow_at: Takes one message"),
+            ("api/NetSession", "- NetSession::simulate_link: Like"),
             ("api/InputBuffer::take", "pub fn take(&mut self)"),
             ("api/Interpolation", "- Interpolation::present:"),
         ] {

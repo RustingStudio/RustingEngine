@@ -43,12 +43,15 @@ pub const MAX_PENDING: usize = 240;
 #[derive(Clone, Debug)]
 pub struct Prediction<I> {
     pending: VecDeque<(u64, I)>,
+    /// The tick of the last [`Prediction::rebase`].
+    floor: Option<u64>,
 }
 
 impl<I> Default for Prediction<I> {
     fn default() -> Self {
         Self {
             pending: VecDeque::new(),
+            floor: None,
         }
     }
 }
@@ -91,6 +94,29 @@ impl<I> Prediction<I> {
         state
     }
 
+    /// Moves the object to `state` as of `tick`, as after a teleport or
+    /// respawn: forgets the inputs up to `tick`, keeps the newer ones (the
+    /// input just sent), and returns `state` with them replayed by `step`.
+    /// Move the host's copy the same way, its inputs up to `tick` counting
+    /// as applied. Host replies sent before the move still arrive: skip the
+    /// ones [`Prediction::is_stale`] reports instead of reconciling them.
+    pub fn rebase<S>(
+        &mut self,
+        tick: u64,
+        state: S,
+        step: impl FnMut(&mut S, &I),
+    ) -> S {
+        self.floor = Some(tick);
+        self.reconcile(tick, state, step)
+    }
+
+    /// Whether a host reply for `acked_tick` is from before the last
+    /// [`Prediction::rebase`], so its state is from before the move.
+    #[must_use]
+    pub fn is_stale(&self, acked_tick: u64) -> bool {
+        self.floor.is_some_and(|floor| acked_tick <= floor)
+    }
+
     /// Inputs not yet confirmed, oldest first.
     pub fn pending(&self) -> impl Iterator<Item = &(u64, I)> {
         self.pending.iter()
@@ -110,7 +136,8 @@ pub struct Smoothing {
 
 impl Smoothing {
     /// Halves the shown error every `half_life`. A correction longer than
-    /// `snap` metres (a teleport or respawn) shows at once instead.
+    /// `snap` metres shows at once instead. Call [`Smoothing::teleport`]
+    /// for a move the game makes on purpose, however short.
     pub fn new(half_life: Duration, snap: f32) -> Self {
         Self {
             offset: [0.0; 3],
@@ -131,6 +158,14 @@ impl Smoothing {
         let offset: [f32; 3] = std::array::from_fn(|i| shown[i] - corrected[i]);
         let length = offset.iter().map(|x| x * x).sum::<f32>().sqrt();
         self.offset = if length > self.snap { [0.0; 3] } else { offset };
+    }
+
+    /// Drops what is left of the last correction, so the object shows at
+    /// its simulated position at once: call it with
+    /// [`Prediction::rebase`] on a teleport or respawn, which must not
+    /// glide whatever `snap` is.
+    pub fn teleport(&mut self) {
+        self.offset = [0.0; 3];
     }
 
     /// Where to draw `simulated` after `elapsed` more time. Feed only
@@ -207,5 +242,31 @@ mod tests {
         // A teleport snaps.
         smoothing.correct(position, [50.0, 0.0, 0.0]);
         assert_eq!(smoothing.shown([50.0, 0.0, 0.0], Duration::ZERO)[0], 50.0);
+        // So does a short one the game asks for, under the snap distance.
+        smoothing.correct([51.0, 0.0, 0.0], [50.0, 0.0, 0.0]);
+        smoothing.teleport();
+        assert_eq!(smoothing.shown([50.0, 0.0, 0.0], Duration::ZERO)[0], 50.0);
+    }
+
+    #[test]
+    fn rebase_keeps_the_newest_input_and_skips_older_replies() {
+        let step = |x: &mut f32, input: &f32| *x += input;
+        let mut prediction = Prediction::new();
+        for tick in 1..=5 {
+            prediction.push(tick, 1.0);
+        }
+        assert!(!prediction.is_stale(3), "no rebase yet");
+        // Respawned at 100 as of tick 4: tick 5's input is replayed on it.
+        assert_eq!(prediction.rebase(4, 100.0, step), 101.0);
+        assert_eq!(
+            prediction.pending().map(|(t, _)| *t).collect::<Vec<_>>(),
+            [5]
+        );
+        // A reply the host sent before the move is skipped; one after is
+        // reconciled as usual.
+        assert!(prediction.is_stale(3) && prediction.is_stale(4));
+        assert!(!prediction.is_stale(5));
+        prediction.push(6, 1.0);
+        assert_eq!(prediction.reconcile(5, 101.0, step), 102.0);
     }
 }

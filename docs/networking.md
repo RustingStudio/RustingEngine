@@ -11,8 +11,8 @@ to the host, and the host forwards what other clients need (a star).
   (`serde_json::to_vec`) or bincode in it.
 - `poll()` never blocks. Call it once per frame or tick.
 - `rusting docs show api/net` lists every type and function with its
-  signature; `api/net::predict`, `api/net::input` and
-  `api/net::interpolate` list the helpers below, and `api/<name>` (such as
+  signature; `api/net::predict`, `api/net::input`, `api/net::interpolate`
+  and `api/net::limit` list the helpers below, and `api/<name>` (such as
   `api/NetSession` or `api/Smoothing::correct`) shows one.
 
 ## Host and join by address
@@ -297,6 +297,12 @@ for event in session.poll() {
     }
 }
 ```
+
+  `allow` reads the wall clock, so its answers change from run to run.
+  A host on the fixed tick should call `limit.allow_at(from,
+  time.fixed_tick, time.fixed_delta)` instead: it times the buckets by the tick number, so a
+  scenario that floods the host refuses the same messages every run.
+  Use one of the two per limiter.
 
 ## Remote procedure calls
 
@@ -655,8 +661,28 @@ position = prediction.reconcile(acked_tick, host_position, steer);
 
   The simulation keeps the reconciled `position`; only the drawn one
   lags, halving its error every half-life (100 ms here). A correction
-  longer than the snap distance (2 m here: a teleport or respawn) shows
-  at once. Never feed `drawn` back into `steer` or the host.
+  longer than the snap distance (2 m here) shows at once. Never feed
+  `drawn` back into `steer` or the host.
+- A teleport or respawn moves the object on purpose. Rebase the
+  prediction on the new state instead of rebuilding it, and drop the
+  drawing offset:
+
+  ```rust
+  // After pushing and sending this tick's input:
+  position = prediction.rebase(tick - 1, spawn_point, steer);
+  smoothing.teleport();
+  // On each host reply after that:
+  if !prediction.is_stale(acked_tick) {
+      position = prediction.reconcile(acked_tick, host_position, steer);
+  }
+  ```
+
+  `rebase` forgets the inputs up to its tick, keeps (and replays) newer
+  ones, and makes `is_stale` report replies the host sent before the
+  move, which still carry the old position. Move the host's copy to the
+  same state with its inputs up to that tick counted as applied.
+  `teleport` shows the object at its new position at once, however short
+  the move, so the snap distance only has to suit corrections.
 - A walking player needs no hand-written `steer`.
   `PlayerController::step` runs one tick of the same movement as
   `rusting.player_controller` from a `PlayerInput` instead of the local
@@ -703,11 +729,31 @@ session.simulate(NetConditions {
 
 - It delays what `poll` returns on this end. Set it on the host and on a
   client for a 150 ms round trip.
-- Messages stay reliable and in order. A lost message is resent after one
-  more round trip (at least 200 ms), and the messages behind it wait too,
-  as on real TCP.
-- The same seed gives the same delays. `NetConditions::default()` turns
-  it off.
+- Reliable messages stay reliable and in order. A lost one is resent
+  after one more round trip (at least 200 ms), and the messages behind it
+  on the same connection wait too, as on real TCP: a direct host has one
+  connection per client, a relay session one for everyone. `Closed` comes
+  after every reliable event held.
+- Unreliable messages (`send_unreliable`) that the loss picks are gone
+  where they travel unreliably, over direct UDP and in a loopback session,
+  so a game can test its input redundancy and newest-state filters. Where
+  they fall back to the reliable route (through a relay, or before a
+  client's first datagram reached the host) they are resent like reliable
+  ones.
+- The same seed gives the same delays and losses; each peer's link draws
+  from its own stream. `NetConditions::default()` turns it off.
+- `simulate_link(peer, conditions)` sets what this end receives from one
+  peer, over the session's conditions. A host whose own player is a
+  loopback client lags the bots but not that client:
+
+  ```rust
+  let lag = NetConditions { latency: Duration::from_millis(100), ..Default::default() };
+  host.simulate(lag); // every link...
+  host.simulate_link(local.id(), NetConditions::default()); // ...but this one
+  for bot in &bots {
+      bot.simulate(lag); // and not on `local` itself
+  }
+  ```
 - In a `"realtime": true` scenario the delays count from each tick's
   planned time, not the wall clock, so a slow `capture` frame does not
   change the tick a message arrives on. A copy of the scenario without
@@ -732,10 +778,15 @@ positions. They arrive as the same `NetEvent::Message`.
   address. A client whose UDP leaves from another public address (rare,
   some carrier NATs) gets no unreliable messages through.
 - The host listens for UDP on its TCP port: open both in the firewall.
-- They go reliably where there is no UDP route: through a relay, in a
-  loopback session, to a client whose first datagram has not reached
-  the host yet, and from a host whose UDP port was already taken.
-- `simulate` drops them at the loss rate instead of resending them.
+- They go reliably where there is no UDP route: through a relay, to a
+  client whose first datagram has not reached the host yet, and from a
+  host whose UDP port was already taken. A loopback session gives them a
+  channel of their own, as UDP beside TCP: they arrive after that poll's
+  reliable events.
+- `simulate` drops them at the loss rate instead of resending them,
+  except where they go reliably.
+- One sent just before its sender left never comes after that sender's
+  `Disconnected` (or the host's `Closed`): `poll` drops it.
 
 ## Tests without sockets
 
