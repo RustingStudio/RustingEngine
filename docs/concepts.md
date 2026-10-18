@@ -552,6 +552,19 @@ A scenario fails when no tick finishes for 60 seconds, for example after a
 deadlock in game code. The failure names the last tick that finished. Set
 `RUSTING_TEST_STALL_SECS` to change the limit, or to `0` to turn it off.
 
+To read values without checking them, add a `report` step:
+`{"tick": 200, "report": ["counter:xp", "Player/transform/position"]}`.
+Each name is an entity name followed by a JSON pointer, or `counter:<name>`
+alone for a counter's value. The step never fails; its result's `actual`
+maps each name to its value, or to `null` when the entity or path is
+missing, so one run reads every value a test needs. `log` reads one value
+the same way.
+
+A check with `"within": N` passes on the first tick through `N` that it
+holds; its result in the report gives that tick as `passed_at_tick`, so a
+scenario can measure how long something took, such as an edit's round trip
+under simulated lag.
+
 A scenario stops at its first failed check. To list every failed check,
 including several at the same tick, set `"keep_going": true` in the
 scenario, pass `--keep-going` to `rusting test`, or set the environment

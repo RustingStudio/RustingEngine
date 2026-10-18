@@ -6256,6 +6256,7 @@ fn start_stall_watchdog(
             ok: false,
             message: crate::scenario::stall_message(limit, finished),
             actual: serde_json::Value::Null,
+            passed_at_tick: None,
         };
         eprintln!("scenario `{name}`: {}", failure.message);
         let report = ScenarioReport {

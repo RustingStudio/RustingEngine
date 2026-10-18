@@ -584,7 +584,9 @@ add the `mod` line and call it reports to `src/main.rs` (`rusting recipe list`).
   (`[x, y]` as fractions of the view, `[0.5, 0.5]` is the center), `log`
   (`{"entity", "path"}`; records the value, with `until` on every tick,
   and never fails: use it instead of `eprintln!` to debug a scenario;
-  plain `rusting test` prints each logged value as `tick N: ...`). A
+  plain `rusting test` prints each logged value as `tick N: ...`),
+  `report` (`["counter:xp", "Player/transform/position"]`: several values
+  in one result's `actual`, `null` when missing; never fails). A
   failed scenario also prints the last 20 lines of the game's stderr.
 - Each scenario runs with an empty user data folder; top-level `files`
   copies save fixtures into it. Menus, saves and rebinding:

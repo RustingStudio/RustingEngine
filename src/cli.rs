@@ -5965,7 +5965,9 @@ pub fn test_game_folder(
             .flatten()
             .filter(|step| {
                 step["message"].as_str().is_some_and(|message| {
-                    message.starts_with("log: ") || message.contains("; warning: ")
+                    message.starts_with("log: ")
+                        || message.starts_with("report: ")
+                        || message.contains("; warning: ")
                 })
             })
             .map(|step| json!({"tick": step["tick"], "message": step["message"]}))
