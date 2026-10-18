@@ -551,6 +551,14 @@ stay where they spawned.
 A scenario fails when no tick finishes for 60 seconds, for example after a
 deadlock in game code. The failure names the last tick that finished. Set
 `RUSTING_TEST_STALL_SECS` to change the limit, or to `0` to turn it off.
+Every 5 seconds without a finished tick, the game prints
+a line such as
+`` [rusting test] scenario `w3`: still on tick 0 after 5 s `` to stderr.
+`rusting test` shows these lines even without `--stderr`, and never on
+stdout, so `--json` output stays clean. A debug build of a heavy game, one
+that generates a large world at startup for example, can take minutes
+where `rusting test --release` takes seconds; use `--release` for such
+games.
 
 To read values without checking them, add a `report` step:
 `{"tick": 200, "report": ["counter:xp", "Player/transform/position"]}`.

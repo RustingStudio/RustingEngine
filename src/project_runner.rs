@@ -6226,6 +6226,8 @@ pub fn run_project_scenario<P: Plugin>(
 /// [`crate::scenario::STALL_SECS_ENV`] seconds, writes a failed report
 /// naming the last finished tick and exits the process with code 1. A game
 /// that deadlocks then fails its test instead of hanging `rusting test`.
+/// Until then, each 5 s without a finished tick prints a progress line to
+/// stderr, also when the limit is `0` (off).
 fn start_stall_watchdog(
     scenario: &crate::scenario::Scenario,
     report_path: Option<PathBuf>,
@@ -6239,17 +6241,27 @@ fn start_stall_watchdog(
     // would outlive its run and exit the process during later slow tests.
     // ponytail: no per-run stop signal; add one if a process ever runs
     // several scenarios outside tests.
-    if secs == 0 || cfg!(test) {
+    if cfg!(test) {
         return;
     }
-    let limit = std::time::Duration::from_secs(secs);
+    let limit = (secs > 0).then(|| std::time::Duration::from_secs(secs));
     let (name, seed) = (scenario.name.clone(), scenario.seed);
     std::thread::spawn(move || {
         let finished = crate::scenario::wait_for_stall(
             limit,
             std::time::Duration::from_millis(200),
+            crate::scenario::PROGRESS_EVERY,
             || TICKS_FINISHED.load(std::sync::atomic::Ordering::Relaxed),
+            |finished, quiet_for| {
+                eprintln!(
+                    "{}",
+                    crate::scenario::progress_message(
+                        &name, finished, quiet_for
+                    )
+                );
+            },
         );
+        let limit = limit.unwrap_or_default();
         let failure = StepResult {
             tick: u32::try_from(finished.saturating_sub(1)).unwrap_or(u32::MAX),
             step: 0,

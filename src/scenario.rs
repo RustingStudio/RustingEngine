@@ -50,25 +50,66 @@ pub const DEFAULT_STALL_SECS: u64 = 60;
 pub(crate) static TICKS_FINISHED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Starts the lines a scenario run prints to stderr while it makes no
+/// progress. `rusting test` shows these lines even without `--stderr`.
+pub const PROGRESS_PREFIX: &str = "[rusting test] ";
+/// Quiet time before the first progress line, and between later ones.
+pub(crate) const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
 /// Polls `ticks_finished` every `poll` and returns its value once it has
-/// not changed for `limit`: the run is stuck after that many ticks.
+/// not changed for `limit` (never, when `None`): the run is stuck after
+/// that many ticks. While it waits, `quiet(finished, quiet_for)` runs each
+/// time another `every` passes without a finished tick.
 pub(crate) fn wait_for_stall(
-    limit: Duration,
+    limit: Option<Duration>,
     poll: Duration,
+    every: Duration,
     ticks_finished: impl Fn() -> u64,
+    mut quiet: impl FnMut(u64, Duration),
 ) -> u64 {
     let mut last = ticks_finished();
     let mut since = std::time::Instant::now();
+    let mut next = every;
     loop {
         std::thread::sleep(poll);
         let now = ticks_finished();
         if now != last {
             last = now;
             since = std::time::Instant::now();
-        } else if since.elapsed() >= limit {
+            next = every;
+            continue;
+        }
+        let quiet_for = since.elapsed();
+        if limit.is_some_and(|limit| quiet_for >= limit) {
             return last;
         }
+        if quiet_for >= next {
+            quiet(last, quiet_for);
+            next += every;
+        }
     }
+}
+
+/// Advice for a slow run: debug builds of heavy games are many times slower.
+fn release_hint() -> &'static str {
+    if cfg!(debug_assertions) {
+        "; this is a debug build, and `rusting test --release` runs heavy games many times faster"
+    } else {
+        ""
+    }
+}
+
+/// The stderr line a run prints after `quiet_for` without finishing a tick.
+pub(crate) fn progress_message(
+    name: &str,
+    finished: u64,
+    quiet_for: Duration,
+) -> String {
+    format!(
+        "{PROGRESS_PREFIX}scenario `{name}`: still on tick {finished} after {} s{}",
+        quiet_for.as_secs(),
+        release_hint()
+    )
 }
 
 /// The failure a stalled run reports after `finished` ticks.
@@ -78,8 +119,9 @@ pub(crate) fn stall_message(limit: Duration, finished: u64) -> String {
         ticks => format!("the last finished tick is {}", ticks - 1),
     };
     format!(
-        "no tick finished in {} s; {last}. Look for a deadlock (a Mutex locked twice) or an endless loop in game code; raise the limit with {STALL_SECS_ENV}",
-        limit.as_secs()
+        "no tick finished in {} s; {last}. Look for a deadlock (a Mutex locked twice) or an endless loop in game code; raise the limit with {STALL_SECS_ENV}{}",
+        limit.as_secs(),
+        release_hint()
     )
 }
 
@@ -3919,24 +3961,36 @@ mod tests {
 
     #[test]
     fn a_stalled_run_reports_its_last_finished_tick() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::sync::Arc;
-        let ticks = Arc::new(AtomicU64::new(0));
-        let worker = Arc::clone(&ticks);
-        // Ten ticks finish, then the game hangs.
-        let game = std::thread::spawn(move || {
-            for _ in 0..10 {
-                worker.fetch_add(1, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
+        // A tick finishes on each of the first ten polls, then the game
+        // hangs. Counting polls, not time, keeps this right on a busy host.
+        let polls = std::cell::Cell::new(0_u64);
+        let mut notices = Vec::new();
         let finished = wait_for_stall(
-            Duration::from_millis(150),
+            Some(Duration::from_millis(400)),
             Duration::from_millis(10),
-            || ticks.load(Ordering::Relaxed),
+            Duration::from_millis(20),
+            || {
+                polls.set(polls.get() + 1);
+                polls.get().min(10)
+            },
+            |finished, quiet_for| notices.push((finished, quiet_for)),
         );
-        game.join().unwrap();
         assert_eq!(finished, 10);
+        assert!(!notices.is_empty(), "a quiet run prints progress lines");
+        assert!(notices.iter().all(|(ticks, quiet_for)| {
+            *ticks == 10
+                && *quiet_for >= Duration::from_millis(20)
+                && *quiet_for < Duration::from_millis(400)
+        }));
+        assert!(notices.windows(2).all(|pair| pair[0].1 < pair[1].1));
+        let line = progress_message("w3", 0, Duration::from_secs(5));
+        assert!(
+            line.starts_with(
+                "[rusting test] scenario `w3`: still on tick 0 after 5 s"
+            ),
+            "{line}"
+        );
+        assert_eq!(line.contains("--release"), cfg!(debug_assertions));
         let message = stall_message(Duration::from_secs(60), finished);
         assert!(message.starts_with("no tick finished in 60 s"), "{message}");
         assert!(message.contains("last finished tick is 9"), "{message}");

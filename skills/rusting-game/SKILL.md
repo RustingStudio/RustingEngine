@@ -590,6 +590,9 @@ add the `mod` line and call it reports to `src/main.rs` (`rusting recipe list`).
   `report` (`["counter:xp", "Player/transform/position"]`: several values
   in one result's `actual`, `null` when missing; never fails). A
   failed scenario also prints the last 20 lines of the game's stderr.
+- Heavy games (big generated worlds) run scenarios many times faster with
+  `rusting test --release`. A run that finishes no tick for 5 s prints
+  `[rusting test] ... still on tick N` to stderr.
 - Each scenario runs with an empty user data folder; top-level `files`
   copies save fixtures into it. Menus, saves and rebinding:
   `rusting docs show guide/menus-and-ui`.

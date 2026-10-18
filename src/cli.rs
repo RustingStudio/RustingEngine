@@ -4595,20 +4595,23 @@ fn run_process_echoing(
         })
     };
     let stdout = read(child.stdout.take().map(|pipe| Box::new(pipe) as _));
-    let stderr = match (echo, child.stderr.take()) {
-        (true, Some(pipe)) => std::thread::spawn(move || {
+    // A scenario's progress lines show even when the rest is kept quiet.
+    let stderr = match child.stderr.take() {
+        Some(pipe) => std::thread::spawn(move || {
             let mut text = String::new();
             let mut pipe = std::io::BufReader::new(pipe);
             let mut line = Vec::new();
             while pipe.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
                 let chunk = String::from_utf8_lossy(&line);
-                eprint!("{chunk}");
+                if echo || chunk.starts_with(crate::scenario::PROGRESS_PREFIX) {
+                    eprint!("{chunk}");
+                }
                 text.push_str(&chunk);
                 line.clear();
             }
             text
         }),
-        (_, pipe) => read(pipe.map(|pipe| Box::new(pipe) as _)),
+        None => read(None),
     };
     let mut timed_out = false;
     let status = loop {
