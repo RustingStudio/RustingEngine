@@ -139,6 +139,12 @@ pub const CODES: &[CodeInfo] = &[
         "rusting check --json",
     ),
     code(
+        "BUILD_PROFILE_SLOW",
+        "The game's Cargo.toml lacks `opt-level = 1` under [profile.dev] or `incremental = true` under [profile.release], which `rusting new` writes: debug ticks and tests then run several times slower, and release rebuilds take about twice as long.",
+        "Run `rusting fix`; it adds only the keys the manifest does not set and keeps your own values.",
+        "rusting fix",
+    ),
+    code(
         "BUILD_TOOL_MISSING",
         "Cargo could not be started.",
         "Install Rust through rustup and make sure `cargo` is on PATH; `rusting doctor` reports what it finds.",

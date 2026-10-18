@@ -1110,6 +1110,24 @@ pub fn engine_dependency(
     })
 }
 
+/// Build profile keys a game's `Cargo.toml` sets for quick test loops:
+/// the table, its key, the line `rusting new` writes, and the comment above
+/// the table. `rusting fix` adds the ones an older game lacks.
+pub(crate) const FAST_PROFILES: [(&str, &str, &str, &str); 2] = [
+    (
+        "[profile.dev]",
+        "opt-level",
+        "opt-level = 1",
+        "# Lightly optimize the game's own code: ticks run several times faster\n# than at opt-level 0 and keep debug assertions and overflow checks.\n",
+    ),
+    (
+        "[profile.release]",
+        "incremental",
+        "incremental = true",
+        "# Rebuild release games incrementally, in about half the time.\n",
+    ),
+];
+
 fn write_project_template(
     root: &Path,
     name: &str,
@@ -1121,9 +1139,12 @@ fn write_project_template(
     }
 
     let package_name = cargo_package_name(name);
-    let cargo = format!(
-        "[package]\nname = \"{package_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nrusting_engine = {{ {engine_dependency}, default-features = false, features = [\"ui\"] }}\n\n[workspace]\n\n# Debug builds of the engine are too slow to play: optimize dependencies\n# and keep the game's own code quick to rebuild.\n[profile.dev.package.\"*\"]\nopt-level = 3\n"
+    let mut cargo = format!(
+        "[package]\nname = \"{package_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nrusting_engine = {{ {engine_dependency}, default-features = false, features = [\"ui\"] }}\n\n[workspace]\n\n# Debug builds of the engine are too slow to play: optimize dependencies.\n[profile.dev.package.\"*\"]\nopt-level = 3\n"
     );
+    for (table, _, line, comment) in FAST_PROFILES {
+        cargo.push_str(&format!("\n{comment}{table}\n{line}\n"));
+    }
     std::fs::write(root.join("Cargo.toml"), cargo)?;
 
     let manifest = ProjectManifest {
@@ -3534,6 +3555,11 @@ hot reload failed: failed to load `assets/crate.rtexture`: bad header
         let cargo =
             std::fs::read_to_string(project.root.join("Cargo.toml")).unwrap();
         assert!(cargo.contains("features = [\"ui\"]"), "{cargo}");
+        assert!(
+            cargo.contains("\n[profile.dev]\nopt-level = 1\n"),
+            "{cargo}"
+        );
+        assert!(cargo.contains("[profile.release]\nincremental = true\n"));
 
         let mut app = App::new();
         app.add_plugin(AssetPlugin).unwrap();

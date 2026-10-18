@@ -395,10 +395,12 @@ and where it happened, and the stack trace with function names, such as
 to send the newest file with a bug report.
 
 A release build has function names but no file and line numbers in the
-trace. To add them, put this in the game's `Cargo.toml`:
+trace. To add them, put this under `[profile.release]` in the game's
+`Cargo.toml`:
 
 ```toml
 [profile.release]
+incremental = true
 debug = "line-tables-only"
 ```
 

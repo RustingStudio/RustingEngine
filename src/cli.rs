@@ -3713,6 +3713,28 @@ pub fn fix_project(root: &Path, dry_run: bool) -> CliResult {
             "operation": "refresh_agents",
         }));
     }
+    let cargo = root.join("Cargo.toml");
+    let fast = std::fs::read_to_string(&cargo)
+        .ok()
+        .and_then(|text| with_fast_profiles(&text));
+    if let Some(text) = fast {
+        if !dry_run {
+            if let Err(error) =
+                crate::runtime::write_atomic(&cargo, text.as_bytes())
+            {
+                return CliResult::failure(
+                    "IO_ERROR",
+                    error.to_string(),
+                    Some(cargo),
+                );
+            }
+        }
+        applied.push(json!({
+            "message": "added the quick build profile keys to Cargo.toml",
+            "file": cargo,
+            "operation": "fast_profiles",
+        }));
+    }
     // Each round renames at least one key, so this bounds a file with many.
     for _ in 0..64 {
         let mut validation = validate_project(root);
@@ -5212,6 +5234,7 @@ pub fn check_project(root: &Path) -> CliResult {
             );
             result.diagnostics.extend(outdated_cli(&project.root));
             result.diagnostics.extend(outdated_agents(&project.root));
+            result.diagnostics.extend(slow_cargo_profile(&project.root));
             result
         }
         Err(result) => result,
@@ -5233,6 +5256,64 @@ fn outdated_agents(root: &Path) -> Option<Diagnostic> {
         message: "AGENTS.md differs from this engine's copy, so it may miss \
                   newer features; `rusting fix` replaces it and keeps yours \
                   as AGENTS.md.old"
+            .into(),
+        file: Some(path),
+        ..Diagnostic::default()
+    })
+}
+
+/// The game's `Cargo.toml` with the [`crate::project::FAST_PROFILES`]
+/// keys it does not set added, or `None` when it sets them all or is not a
+/// workspace root (cargo ignores profiles elsewhere). A key goes into its
+/// table when the table exists, else the table is appended; a key the
+/// owner set keeps its value.
+fn with_fast_profiles(manifest: &str) -> Option<String> {
+    let is_header = |line: &str, table: &str| {
+        line.split('#').next().unwrap_or("").trim() == table
+    };
+    if !manifest.lines().any(|line| is_header(line, "[workspace]")) {
+        return None;
+    }
+    let mut lines: Vec<String> = manifest.lines().map(str::to_owned).collect();
+    let mut changed = false;
+    for (table, key, line, comment) in crate::project::FAST_PROFILES {
+        match lines.iter().position(|l| is_header(l, table)) {
+            Some(at) => {
+                let set = lines[at + 1..]
+                    .iter()
+                    .map(|l| l.trim_start())
+                    .take_while(|l| !l.starts_with('['))
+                    .any(|l| {
+                        l.strip_prefix(key).is_some_and(|rest| {
+                            rest.trim_start().starts_with('=')
+                        })
+                    });
+                if !set {
+                    lines.insert(at + 1, line.to_owned());
+                    changed = true;
+                }
+            }
+            None => {
+                lines.push(format!("\n{comment}{table}\n{line}"));
+                changed = true;
+            }
+        }
+    }
+    changed.then(|| lines.join("\n") + "\n")
+}
+
+/// A `BUILD_PROFILE_SLOW` warning when the game's `Cargo.toml` lacks the
+/// quick build profile keys `rusting new` writes.
+fn slow_cargo_profile(root: &Path) -> Option<Diagnostic> {
+    let path = root.join("Cargo.toml");
+    with_fast_profiles(&std::fs::read_to_string(&path).ok()?)?;
+    Some(Diagnostic {
+        code: "BUILD_PROFILE_SLOW",
+        severity: "warning",
+        message: "Cargo.toml lacks `opt-level = 1` under [profile.dev] or \
+                  `incremental = true` under [profile.release], so debug \
+                  ticks and release rebuilds are several times slower; \
+                  `rusting fix` adds the missing keys"
             .into(),
         file: Some(path),
         ..Diagnostic::default()
@@ -7670,6 +7751,46 @@ name=$(cat \"$RUSTING_TEST_SCENARIO\")
         }
         std::fs::remove_dir_all(marker.parent().unwrap().parent().unwrap())
             .unwrap();
+    }
+
+    #[test]
+    fn fix_adds_only_the_build_profile_keys_a_game_lacks() {
+        let old = "[package]\nname = \"g\"\n\n[workspace]\n\n[profile.dev.package.\"*\"]\nopt-level = 3\n";
+        let fixed = with_fast_profiles(old).unwrap();
+        assert!(fixed.starts_with(old), "{fixed}");
+        assert!(
+            fixed.contains("\n[profile.dev]\nopt-level = 1\n"),
+            "{fixed}"
+        );
+        assert!(fixed.contains("\n[profile.release]\nincremental = true\n"));
+        assert_eq!(with_fast_profiles(&fixed), None);
+        // The owner's own values stay; a missing key joins its table.
+        let own = "[workspace]\n[profile.dev]\nopt-level = 0 # mine\n\n[profile.release] # ship\nlto = true\n";
+        assert_eq!(
+            with_fast_profiles(own).unwrap(),
+            "[workspace]\n[profile.dev]\nopt-level = 0 # mine\n\n[profile.release] # ship\nincremental = true\nlto = true\n"
+        );
+        let set = "[workspace]\n[profile.dev]\nopt-level=2\n[profile.release]\nincremental = false\n";
+        assert_eq!(with_fast_profiles(set), None);
+        // A workspace member's profiles are ignored by cargo: left alone.
+        assert_eq!(with_fast_profiles("[package]\nname = \"g\"\n"), None);
+
+        let root = std::env::temp_dir()
+            .join(format!("rusting-profiles-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Cargo.toml"), old).unwrap();
+        let code = slow_cargo_profile(&root).unwrap().code;
+        assert_eq!(code, "BUILD_PROFILE_SLOW");
+        let dry = fix_project(&root, true);
+        assert_eq!(dry.data["fixes"][0]["operation"], "fast_profiles");
+        assert!(slow_cargo_profile(&root).is_some());
+        let _ = fix_project(&root, false);
+        assert_eq!(
+            std::fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+            fixed
+        );
+        assert!(slow_cargo_profile(&root).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

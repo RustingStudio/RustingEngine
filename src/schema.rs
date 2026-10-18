@@ -328,7 +328,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation {
         name: "fix",
         usage: "fix [project-root] [--dry-run] [--json]",
-        summary: "Apply every certain fix `validate` finds to the main scene: a misspelled key is renamed in place, so nothing else in the file changes. --dry-run lists the fixes without writing. Problems without a certain fix stay as diagnostics.",
+        summary: "Apply every certain fix `validate` finds to the main scene: a misspelled key is renamed in place, so nothing else in the file changes. It also replaces an outdated engine AGENTS.md (keeping AGENTS.md.old) and adds the build profile keys `rusting new` writes (`opt-level = 1` under [profile.dev], `incremental = true` under [profile.release]) when Cargo.toml does not set them, keeping values you set. --dry-run lists the fixes without writing. Problems without a certain fix stay as diagnostics.",
         gpu: NO_GPU,
         defaults: &[("project-root", "the current folder")],
         example: "fix my_game --dry-run --json",
@@ -336,7 +336,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation {
         name: "check",
         usage: "check [project-root] [--json]",
-        summary: "Validate the project, then compile its Rust code with a debug `cargo build`, the same build `run` and `test` reuse. The first build of a new project compiles the engine and takes minutes; later ones take seconds.",
+        summary: "Validate the project, then compile its Rust code with a debug `cargo build`, the same build `run` and `test` reuse. The first build of a new project compiles the engine and takes minutes; later ones take seconds. Warns with AGENTS_OUTDATED or BUILD_PROFILE_SLOW when AGENTS.md or Cargo.toml is older than what `rusting new` writes; `rusting fix` updates them.",
         gpu: NO_GPU,
         defaults: &[("project-root", "the current folder")],
         example: "check my_game --json",

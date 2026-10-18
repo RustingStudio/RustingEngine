@@ -27,8 +27,10 @@ aim), `core_defense` (top-down, mouse), `lantern_grid` (click puzzle),
    `third-person`, `2d` (platformer), `sandbox` (physics pile), `3d`,
    `starter`. The template gives a floor, a player with a camera, lights and
    an `AGENTS.md` with the project's rules. Read that `AGENTS.md`. Its
-   `Cargo.toml` builds the engine optimized even in debug builds; keep
-   that profile, or a busy physics scene drops to a few frames a second.
+   `Cargo.toml` builds the engine optimized even in debug builds and the
+   game's code at `opt-level = 1`; keep those profiles, or a busy physics
+   scene drops to a few frames a second and tests run several times slower.
+   `rusting fix` adds them to an older game.
 2. `rusting schema --json` lists every scene section and component with
    field names, defaults and units. Check field names there before writing
    scene JSON (a directional light's brightness is `illuminance`, not
