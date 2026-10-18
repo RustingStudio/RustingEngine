@@ -1458,6 +1458,7 @@ mod tests {
             ("api/Prediction", "- Prediction::is_stale: Whether"),
             ("api/Smoothing", "- Smoothing::teleport: Drops what"),
             ("api/RateLimit", "- RateLimit::allow_at: Takes one message"),
+            ("api/NetSession", "- NetSession::simulate_link: Like"),
             ("api/InputBuffer::take", "pub fn take(&mut self)"),
             ("api/Interpolation", "- Interpolation::present:"),
         ] {

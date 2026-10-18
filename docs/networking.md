@@ -729,11 +729,26 @@ session.simulate(NetConditions {
 
 - It delays what `poll` returns on this end. Set it on the host and on a
   client for a 150 ms round trip.
-- Messages stay reliable and in order. A lost message is resent after one
-  more round trip (at least 200 ms), and the messages behind it wait too,
-  as on real TCP.
-- The same seed gives the same delays. `NetConditions::default()` turns
-  it off.
+- Reliable messages stay reliable and in order. A lost one is resent
+  after one more round trip (at least 200 ms), and the messages from the
+  same peer behind it wait too, as on real TCP.
+- Unreliable messages (`send_unreliable`) that the loss picks are gone,
+  in a loopback session too, so a game can test its input redundancy and
+  newest-state filters.
+- The same seed gives the same delays and losses; each peer's link draws
+  from its own stream. `NetConditions::default()` turns it off.
+- `simulate_link(peer, conditions)` sets what this end receives from one
+  peer, over the session's conditions. A host whose own player is a
+  loopback client lags the bots but not that client:
+
+  ```rust
+  let lag = NetConditions { latency: Duration::from_millis(100), ..Default::default() };
+  host.simulate(lag); // every link...
+  host.simulate_link(local.id(), NetConditions::default()); // ...but this one
+  for bot in &bots {
+      bot.simulate(lag); // and not on `local` itself
+  }
+  ```
 - In a `"realtime": true` scenario the delays count from each tick's
   planned time, not the wall clock, so a slow `capture` frame does not
   change the tick a message arrives on. A copy of the scenario without
@@ -758,9 +773,11 @@ positions. They arrive as the same `NetEvent::Message`.
   address. A client whose UDP leaves from another public address (rare,
   some carrier NATs) gets no unreliable messages through.
 - The host listens for UDP on its TCP port: open both in the firewall.
-- They go reliably where there is no UDP route: through a relay, in a
-  loopback session, to a client whose first datagram has not reached
-  the host yet, and from a host whose UDP port was already taken.
+- They go reliably where there is no UDP route: through a relay, to a
+  client whose first datagram has not reached the host yet, and from a
+  host whose UDP port was already taken. A loopback session gives them a
+  channel of their own, as UDP beside TCP: they arrive after that poll's
+  reliable events.
 - `simulate` drops them at the loss rate instead of resending them.
 
 ## Tests without sockets
