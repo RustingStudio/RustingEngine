@@ -574,7 +574,9 @@ add the `mod` line and call it reports to `src/main.rs` (`rusting recipe list`).
   "exists", "contains"}` in the user data folder, checked even after a
   quit), `restart`, `expect_quit`,
   `left_stick` / `right_stick` (`[x, y]` gamepad tilt), `focus` (`false`
-  is alt-tab: held inputs release), `set`, `expect`,
+  is alt-tab: held inputs release), `set`, `expect` (`{"ui_text":
+  "needs Workbench"}` passes when a drawn egui label or button contains
+  that text; add `"exists": false` for its absence),
   `expect_events`, `expect_screen` (`on_screen`, `occluded`, `inside`,
   `min_share`, optional `camera`), `expect_pixels` (`region` fractions,
   `mean_min`/`mean_max` `[r, g, b]` 0..255, `stddev_min`/`stddev_max`,

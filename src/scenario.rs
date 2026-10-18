@@ -1334,6 +1334,11 @@ pub struct Expectation {
     /// Counter name, in place of `entity` and `path`: checks its value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counter: Option<String>,
+    /// Text in place of `entity` and `path`: passes when a text the last
+    /// UI frame drew (an egui label or button, painted text) contains it,
+    /// or with `"exists": false` when none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_text: Option<String>,
     /// JSON pointer, for example `/transform/position/1`. Empty for the
     /// whole entity.
     #[serde(default)]
@@ -1490,7 +1495,9 @@ impl Scenario {
                 return fail("until and within cannot both be set");
             }
             let target = match &step.action {
-                StepAction::Expect(e) => Some((&e.entity, &e.counter)),
+                StepAction::Expect(e) if e.ui_text.is_none() => {
+                    Some((&e.entity, &e.counter))
+                }
                 StepAction::Set(e) => Some((&e.entity, &e.counter)),
                 StepAction::Log(e) => Some((&e.entity, &e.counter)),
                 _ => None,
@@ -1501,6 +1508,35 @@ impl Scenario {
                 }
             }
             match &step.action {
+                StepAction::Expect(Expectation {
+                    ui_text: Some(text),
+                    entity,
+                    counter,
+                    path,
+                    equals,
+                    not_equals,
+                    greater_than,
+                    less_than,
+                    finite,
+                    ..
+                }) => {
+                    if text.trim().is_empty() {
+                        return fail("ui_text needs some text");
+                    }
+                    if !entity.is_empty()
+                        || counter.is_some()
+                        || !path.is_empty()
+                        || equals.is_some()
+                        || not_equals.is_some()
+                        || greater_than.is_some()
+                        || less_than.is_some()
+                        || *finite
+                    {
+                        return fail(
+                            "ui_text takes only exists, not entity, counter, path or a comparison",
+                        );
+                    }
+                }
                 StepAction::Expect(expect)
                     if expect.equals.is_none()
                         && expect.not_equals.is_none()
@@ -1558,6 +1594,11 @@ impl Scenario {
             }
         }
         for (index, invariant) in self.invariants.iter().enumerate() {
+            if invariant.ui_text.is_some() {
+                return Err(format!(
+                    "invariant {index}: ui_text works only in expect steps"
+                ));
+            }
             if invariant.entity.is_empty() == invariant.counter.is_none() {
                 return Err(format!(
                     "invariant {index}: give either entity or counter"
@@ -2425,7 +2466,14 @@ pub fn run_scenario(
                 continue;
             }
             let outcome = match &step.action {
-                StepAction::Expect(expect) => check_value(world, expect),
+                StepAction::Expect(expect) => match &expect.ui_text {
+                    Some(text) => check_ui_text(
+                        world,
+                        text,
+                        expect.exists.unwrap_or(true),
+                    ),
+                    None => check_value(world, expect),
+                },
                 StepAction::ExpectEvents(expect) => {
                     check_events(world, expect, &events)
                 }
@@ -3646,6 +3694,51 @@ fn report_target(name: &str) -> (String, String) {
 
 fn check_value(world: &mut World, expect: &Expectation) -> Check {
     check_state(expect, reflected(world, &expect.entity))
+}
+
+/// An `expect` with `ui_text`: whether a text the last UI frame drew
+/// contains `wanted` is `shown`. A failure lists the drawn texts.
+fn check_ui_text(world: &World, wanted: &str, shown: bool) -> Check {
+    #[cfg(feature = "ui")]
+    {
+        let wanted = wanted.trim();
+        let ui = world
+            .get_resource::<crate::runtime::RuntimeUi>()
+            .ok_or_else(|| {
+                ("this build has no runtime UI".into(), Value::Null)
+            })?;
+        let texts: Vec<&str> = ui.texts().collect();
+        let found = texts.iter().any(|text| text.contains(wanted));
+        if found == shown {
+            let state = if found { "is" } else { "is not" };
+            return Ok(format!("UI text `{wanted}` {state} on screen"));
+        }
+        let state = if found { "is still" } else { "is not" };
+        let drawn: Vec<String> = texts
+            .iter()
+            .take(40)
+            .map(|text| format!("`{text}`"))
+            .collect();
+        let drawn = if drawn.is_empty() {
+            "nothing".into()
+        } else {
+            drawn.join(", ")
+        };
+        Err((
+            format!(
+                "UI text `{wanted}` {state} on screen; the last frame drew: {drawn}"
+            ),
+            json!(texts),
+        ))
+    }
+    #[cfg(not(feature = "ui"))]
+    {
+        let _ = (world, wanted, shown);
+        Err((
+            "ui_text needs the engine's `ui` feature".into(),
+            Value::Null,
+        ))
+    }
 }
 
 /// [`check_value`] on the entity's scene form, already read.
@@ -6109,6 +6202,85 @@ mod tests {
         let missing = run(&scenario(3, json!([{"tick": 1, "click": "Load"}])));
         let message = &missing.first_failure.unwrap().message;
         assert!(message.contains("no UI text `Load`"), "{message}");
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_text_expects_check_labels_on_screen_and_their_absence() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let built = Arc::new(AtomicBool::new(false));
+        let game_built = Arc::clone(&built);
+        let mut app = game();
+        app.add_system(ScheduleStage::Update, move |world: &mut World| {
+            let context = world
+                .resource::<crate::runtime::RuntimeUi>()
+                .context()
+                .clone();
+            egui::CentralPanel::default().show(&context, |ui| {
+                if game_built.load(Ordering::Relaxed) {
+                    ui.label("Planks: ready");
+                } else {
+                    ui.label("Planks (needs Workbench)");
+                    if ui.button("Build Workbench").clicked() {
+                        game_built.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        });
+        let report = run_scenario(
+            &mut app,
+            &scenario(
+                12,
+                json!([
+                    {"tick": 2, "expect": {"ui_text": "needs Workbench"}},
+                    {"tick": 2, "expect": {"ui_text": "ready", "exists": false}},
+                    {"tick": 3, "click": "Build Workbench"},
+                    {"tick": 3, "within": 10, "expect": {"ui_text": "needs Workbench", "exists": false}},
+                    {"tick": 11, "expect": {"ui_text": "Planks: ready"}},
+                    {"tick": 12, "expect": {"ui_text": "Workbench"}},
+                ]),
+            ),
+            Path::new("."),
+        );
+        let failure = report.first_failure.as_ref().expect("tick 12 fails");
+        assert_eq!(failure.tick, 12, "{report:#?}");
+        assert!(
+            failure
+                .message
+                .contains("UI text `Workbench` is not on screen")
+                && failure.message.contains("`Planks: ready`"),
+            "{failure:?}"
+        );
+        assert_eq!(failure.actual, json!(["Planks: ready"]), "{failure:?}");
+        assert_eq!(report.steps.iter().filter(|step| step.ok).count(), 5);
+        let gone = report
+            .steps
+            .iter()
+            .find(|step| step.step == 3)
+            .expect("the within step passed");
+        assert!(gone.passed_at_tick.is_some_and(|tick| tick > 3), "{gone:?}");
+
+        let still = run(&scenario(
+            3,
+            json!([{"tick": 2, "expect": {"ui_text": "Ghost", "exists": false}}]),
+        ));
+        assert!(still.passed, "{still:#?}");
+        for (step, error) in [
+            (json!({"ui_text": " "}), "ui_text needs some text"),
+            (
+                json!({"ui_text": "Hi", "entity": "Cube"}),
+                "ui_text takes only exists",
+            ),
+            (
+                json!({"ui_text": "Hi", "equals": 1}),
+                "ui_text takes only exists",
+            ),
+        ] {
+            let bad = scenario(3, json!([{"tick": 1, "expect": step}]));
+            let message = bad.validate().unwrap_err();
+            assert!(message.contains(error), "{message}");
+        }
     }
 
     #[test]

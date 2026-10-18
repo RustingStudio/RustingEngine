@@ -250,6 +250,11 @@ Scenarios drive egui the same way a player does:
   before the next tick, so egui sees one click. It works for egui buttons,
   for HUD buttons, and for text that game code painted. When nothing
   matches, the failure lists the texts on screen.
+- `{"expect": {"ui_text": "needs Workbench"}}` checks that the last frame
+  drew a text containing `needs Workbench`: an egui label, a button, or
+  painted text. Add `"exists": false` to check that no drawn text contains
+  it, for example after a menu closes. A failure lists the texts on screen.
+  Like any `expect`, it takes `until` and `within`.
 - `pointer` with `[x, y]` view fractions, plus a press of an action bound to
   `MouseLeft`, does the same thing by position.
 - `scroll` with `[dx, dy]` turns the mouse wheel that many lines over the
