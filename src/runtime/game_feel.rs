@@ -1588,9 +1588,11 @@ pub struct Fog {
     /// Needs the sun to cast shadows.
     pub light_shafts: f32,
     /// How much `color` is multiplied by the light reaching the fog, 0 to
-    /// 1: the ambient from above (ambient light plus sky light) plus the
-    /// sun. At 1 the fog dims with the scene, so a day/night cycle needs no
-    /// fog changes; `color` then acts as the fog's tint.
+    /// 1: the light level ground gets, the ambient from above (ambient light
+    /// plus sky light) plus each directional light times the sine of its
+    /// height in the sky. At 1 the fog dims with the scene, so a low sun or
+    /// a day/night cycle needs no fog changes; `color` then acts as the
+    /// fog's tint.
     pub ambient_tint: f32,
 }
 

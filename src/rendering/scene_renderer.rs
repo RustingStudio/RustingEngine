@@ -5490,17 +5490,20 @@ impl SceneRenderer {
                 else {
                     continue;
                 };
-                let wanted = surface_pipeline(
-                    item.material,
-                    Some(1),
-                    &active.blend_pipeline,
-                );
-                if !Arc::ptr_eq(&wanted, &bound_pipeline) {
-                    commands
-                        .bind_pipeline_graphics(wanted.clone())
-                        .map_err(|error| SceneRenderError(error.to_string()))?;
-                    bound_pipeline = wanted;
-                }
+                // A double-sided item draws twice, back faces then front
+                // faces, so on a closed mesh the near side blends over the
+                // far side whatever the triangle order.
+                let front = surface
+                    .get(&item.material.key())
+                    .map_or(&active.blend_pipeline, |pipelines| &pipelines[1])
+                    .clone();
+                let back = double_sided(item.material).then(|| {
+                    surface_pipeline(
+                        item.material,
+                        Some(1),
+                        &active.blend_pipeline,
+                    )
+                });
                 let set = texture_set(item.material);
                 if !bound_texture
                     .as_ref()
@@ -5520,15 +5523,25 @@ impl SceneRenderer {
                     render_instances.draw_meshes.len() + item.instance as usize
                         - blended_base
                 });
-                draw_instances(
-                    &mut commands,
-                    mesh,
-                    blended_list,
-                    item.instance,
-                    1,
-                    group.and_then(|group| indirect(gpu_cull, group)),
-                    &recorded,
-                )?;
+                for wanted in back.into_iter().chain([front]) {
+                    if !Arc::ptr_eq(&wanted, &bound_pipeline) {
+                        commands
+                            .bind_pipeline_graphics(wanted.clone())
+                            .map_err(|error| {
+                                SceneRenderError(error.to_string())
+                            })?;
+                        bound_pipeline = wanted;
+                    }
+                    draw_instances(
+                        &mut commands,
+                        mesh,
+                        blended_list,
+                        item.instance,
+                        1,
+                        group.and_then(|group| indirect(gpu_cull, group)),
+                        &recorded,
+                    )?;
+                }
             }
         }
         let sprites = &render_world.sprites;
@@ -10349,8 +10362,9 @@ struct MainPasses {
     blend_pipeline: Arc<GraphicsPipeline>,
     /// Adds screen-space reflections over glossy opaque surfaces.
     reflection_pipeline: Arc<GraphicsPipeline>,
-    /// `pipeline`, `blend_pipeline` and `reflection_pipeline` without back
-    /// face culling, for double-sided materials.
+    /// `pipeline`, `blend_pipeline` and `reflection_pipeline` for
+    /// double-sided materials: without face culling, except the blended twin,
+    /// which draws only back faces, before `blend_pipeline` draws the front.
     double_sided: [Arc<GraphicsPipeline>; 3],
     debug_pipeline: Arc<GraphicsPipeline>,
     debug_on_top_pipeline: Arc<GraphicsPipeline>,
@@ -11149,7 +11163,9 @@ fn create_pipelines(
         create(1, CullMode::Back)?,
         create(2, CullMode::Back)?,
         create(0, CullMode::None)?,
-        create(1, CullMode::None)?,
+        // A double-sided blended surface draws its back faces with this
+        // twin, then its front faces over them with the culled one.
+        create(1, CullMode::Front)?,
         create(2, CullMode::None)?,
     ])
 }
@@ -11189,8 +11205,8 @@ fn cached_pipeline(
 type SurfacePipelines =
     HashMap<(String, String, u32), Result<[Arc<GraphicsPipeline>; 6], String>>;
 
-/// Opaque, blended and overlay pipelines, then their double-sided twins,
-/// per material key for materials
+/// Opaque, blended and overlay pipelines, then their double-sided twins
+/// (the blended one draws back faces only), per material key for materials
 /// with a working surface shader, built for `passes` at `samples`. With
 /// `fog`, the scene's fog shader, every material gets them, running that
 /// fog. Shaders no prepared material uses any more leave the cache.
@@ -14599,6 +14615,28 @@ mod tests {
             plain > 150 && tinted < plain / 2,
             "dim light: plain {plain}, tinted {tinted}"
         );
+        // A sun brightens tinted fog by its height in the sky, as it lights
+        // level ground: a high sun more than a sun 5 degrees up. Both shine
+        // across the view, so neither adds sun_scatter glow.
+        let mut sun_at = |degrees: f32| {
+            let height = degrees.to_radians();
+            scene.render_world.directional_lights.clear();
+            push_directional_light(
+                &mut scene,
+                Vector3::new(-height.cos(), -height.sin(), 0.0),
+                0.5 * crate::runtime::DirectionalLight::LUX_PER_UNIT,
+                false,
+            );
+            scene.render_world.lights_revision += 1;
+            render_pixel(&mut scene, center)[0]
+        };
+        let high = sun_at(90.0);
+        let low = sun_at(5.0);
+        assert!(
+            high > tinted * 3 && low < high / 2 && low >= tinted,
+            "tinted fog: high sun {high}, low sun {low}, no sun {tinted}"
+        );
+        scene.render_world.directional_lights.clear();
         scene.render_world.ambient_light = Some(crate::runtime::AmbientLight {
             color: [1.0; 3],
             intensity: 1.0,
@@ -17259,6 +17297,49 @@ mod tests {
         *scene.assets.materials.get_mut(handle).unwrap() = glass(true);
         let [r, g, b] = render_pixel(&mut scene, [4, 4]);
         assert!(r > 60 && g < 10 && b < 10, "half-clear red glass, got {r}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "run with `--features gpu-tests` on a machine with a Vulkan driver"
+    )]
+    fn blended_double_sided_near_side_covers_far_side() {
+        if vulkano::VulkanLibrary::new().is_err() {
+            eprintln!("skipping: no Vulkan driver present");
+            return;
+        }
+        // One mesh: a red quad facing the camera, listed first, and a green
+        // one behind it facing away. Drawn in index order the far green
+        // side would blend over the near red one.
+        let quad = |z: f32, color: [f32; 4]| {
+            [[-2.0, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0]].map(|[x, y]| {
+                crate::assets::MeshVertex {
+                    position: [x, y, z],
+                    normal: [0.0, 0.0, z.signum()],
+                    color,
+                    ..crate::assets::MeshVertex::default()
+                }
+            })
+        };
+        let mut vertices = quad(0.5, [1.0, 0.0, 0.0, 1.0]).to_vec();
+        vertices.extend(quad(-0.5, [0.0, 1.0, 0.0, 1.0]));
+        let glass = MaterialAsset {
+            model: MaterialModel::Unlit,
+            base_color: [1.0, 1.0, 1.0, 0.5],
+            alpha_mode: AlphaMode::Blend,
+            double_sided: true,
+            ..MaterialAsset::default()
+        };
+        let mut scene = SlabScene::new(&[(0.0, glass)]);
+        let renderable = &mut scene.render_world.renderables[0];
+        renderable.mesh = scene.assets.meshes.insert(MeshAsset {
+            vertices,
+            indices: vec![0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6],
+        });
+        renderable.transform = crate::runtime::GlobalTransform::default();
+        let [r, g, _] = render_pixel(&mut scene, [4, 4]);
+        assert!(r > g + 20, "near red over far green, got r {r} g {g}");
     }
 
     #[test]

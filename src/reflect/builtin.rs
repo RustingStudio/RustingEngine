@@ -1371,8 +1371,9 @@ crate::reflect! {
         },
         ambient_tint: f32 {
             unit: "factor", min: 0.0, max: 1.0,
-            doc: "how much color is multiplied by the ambient light plus the \
-                  sun, so the fog dims with a day/night cycle",
+            doc: "how much color is multiplied by the light level ground \
+                  gets (ambient plus the sun by its height), so the fog dims \
+                  with a day/night cycle",
         },
     }
 }

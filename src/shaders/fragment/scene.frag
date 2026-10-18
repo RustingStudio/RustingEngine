@@ -516,7 +516,11 @@ void main() {
                 1.0 - 2.0 * max(footprint.x, footprint.y) / max(v_water.w, 0.01),
                 0.0, 1.0);
             slope *= 0.15 * v_water.z * fade;
-            normal = normalize(normal - vec3(slope.x, 0.0, slope.y));
+            // The slope tilts the upper side's normal; seen from below,
+            // the back face shows the same tilt turned over.
+            float side = gl_FrontFacing ? 1.0 : -1.0;
+            normal = side
+                * normalize(normal * side - vec3(slope.x, 0.0, slope.y));
         }
         base_color = mix(base_color, vec4(1.0), v_crest);
         // The opaque depth is copied before blended draws when some water

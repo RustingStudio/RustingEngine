@@ -1390,7 +1390,9 @@ pub struct MaterialAsset {
     /// Draws the back faces too, lit as if they faced the viewer, and casts
     /// shadows from both sides: a single quad for a leaf, a plant or a
     /// water surface seen from below. Off by default, so back faces are
-    /// culled; glTF's `doubleSided` sets it.
+    /// culled; glTF's `doubleSided` sets it (Blender exports it for every
+    /// material with Backface Culling off). A blended material draws its
+    /// back faces first, then its front faces over them.
     pub double_sided: bool,
     /// Terrain paint: the base-color texture is an array of four layers
     /// blended by the vertex color's RGBA weights, and the normal texture,
