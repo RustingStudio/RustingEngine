@@ -4665,6 +4665,42 @@ fn divergent_entities_pair_by_scene_id_across_scene_revisions() {
 }
 
 #[test]
+fn divergent_entities_pair_runtime_spawns_by_name_and_entity() {
+    let entry =
+        |entity, name: Option<&str>, scene_id: u128, hash| EntityStateHash {
+            entity,
+            name: name.map(Into::into),
+            scene_id: Some(uuid::Uuid::from_u128(scene_id)),
+            hash,
+        };
+    // `ground` comes from the scene file; the rest were spawned at runtime
+    // and got a fresh random scene ID in each run.
+    let first = [
+        entry(1, Some("ground"), 1, 10),
+        entry(5, Some("score"), 100, 50),
+        entry(6, Some("coins"), 101, 60),
+        entry(7, None, 102, 70),
+    ];
+    let mut second = [
+        entry(1, Some("ground"), 1, 10),
+        entry(5, Some("score"), 200, 50),
+        entry(6, Some("coins"), 201, 61),
+        entry(7, None, 202, 70),
+    ];
+    let found = first_divergent_entity(&first, &second).unwrap();
+    assert_eq!(found.name.as_deref(), Some("coins"));
+    second[2].hash = 60;
+    assert!(first_divergent_entity(&first, &second).is_none());
+    second[3].hash = 71;
+    assert_eq!(first_divergent_entity(&first, &second).unwrap().entity, 7);
+    // A runtime spawn only one run has is reported as added.
+    second[3].hash = 70;
+    let extra = [&second[..], &[entry(8, Some("spark"), 203, 80)]].concat();
+    let found = first_divergent_entity(&first, &extra).unwrap();
+    assert_eq!(found.name.as_deref(), Some("spark"));
+}
+
+#[test]
 fn replays_reproduce_recorded_hashes_and_find_changed_input() {
     let scene = || {
         let mut app = App::new();

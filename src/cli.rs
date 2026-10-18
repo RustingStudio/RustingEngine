@@ -6335,10 +6335,12 @@ struct DeterminismConfig {
 
 /// Builds the game in each configuration, runs it headless for `ticks`
 /// ticks, and compares every tick's state hash with the first
-/// configuration's: debug, release, and release on one CPU when `taskset`
-/// is available. At the first divergence both runs repeat up to that tick
-/// to name the first divergent entity. GPU-class bodies do not simulate
-/// headless, so vendor and driver differences are not covered.
+/// configuration's: debug again (two runs of one build that differ mean
+/// run-to-run nondeterminism, not a compiler difference), release, and
+/// release on one CPU when `taskset` is available. At the first divergence
+/// both runs repeat up to that tick to name the first divergent entity.
+/// GPU-class bodies do not simulate headless, so vendor and driver
+/// differences are not covered.
 pub fn check_game_determinism(root: &Path, ticks: u32) -> CliResult {
     let cooked = cook_project(root);
     if !cooked.ok {
@@ -6351,6 +6353,11 @@ pub fn check_game_determinism(root: &Path, ticks: u32) -> CliResult {
     let mut configs = vec![
         DeterminismConfig {
             name: "debug",
+            release: false,
+            one_cpu: false,
+        },
+        DeterminismConfig {
+            name: "debug-repeat",
             release: false,
             one_cpu: false,
         },
@@ -6379,11 +6386,15 @@ pub fn check_game_determinism(root: &Path, ticks: u32) -> CliResult {
         headless_state_hashes(&project, config, ticks, &out_dir)
     };
     let mut reports = Vec::new();
-    for config in &configs {
-        if let Err(result) =
-            cargo(&project, "build", config.release, None, &[], false)
-        {
-            return result;
+    for (index, config) in configs.iter().enumerate() {
+        // Configurations of one profile share its executable.
+        let built = index > 0 && configs[index - 1].release == config.release;
+        if !built {
+            if let Err(result) =
+                cargo(&project, "build", config.release, None, &[], false)
+            {
+                return result;
+            }
         }
         match run(config, ticks) {
             Ok(report) => reports.push(report),
@@ -6421,24 +6432,43 @@ pub fn check_game_determinism(root: &Path, ticks: u32) -> CliResult {
                 }
                 (Err(result), _) | (_, Err(result)) => return result,
             };
+        let run_to_run = config.release == configs[0].release
+            && config.one_cpu == configs[0].one_cpu;
         data["divergence"] = json!({
             "configurations": [configs[0].name, config.name],
+            "kind": if run_to_run { "run_to_run" } else { "configuration" },
             "tick": tick,
             "entity": entity,
         });
-        let mut result = CliResult::failure(
-            "DETERMINISM_DIVERGED",
-            format!(
-                "{} and {} diverge at tick {tick}{}",
-                configs[0].name,
-                config.name,
-                entity
-                    .and_then(|entity| entity.name)
-                    .map(|name| format!(", first in `{name}`"))
-                    .unwrap_or_default()
+        let first_in = match entity {
+            Some(entity) => entity
+                .name
+                .map(|name| format!(", first in `{name}`"))
+                .unwrap_or_default(),
+            None => format!(
+                "; the rerun to tick {tick} found no entity whose state \
+                 differs (only resources differ, or a nondeterministic \
+                 game did not diverge the same way again)"
             ),
-            None,
-        );
+        };
+        let message = if run_to_run {
+            format!(
+                "two runs of the same {} build diverge at tick \
+                 {tick}{first_in}. The game reads something that changes \
+                 between runs into its world state: results from its own \
+                 worker threads applied whenever they arrive, wall-clock \
+                 time, network timing, or unseeded randomness. A compiler \
+                 difference is not the cause",
+                configs[0].name
+            )
+        } else {
+            format!(
+                "{} and {} diverge at tick {tick}{first_in}",
+                configs[0].name, config.name
+            )
+        };
+        let mut result =
+            CliResult::failure("DETERMINISM_DIVERGED", message, None);
         result.data = data;
         return result;
     }

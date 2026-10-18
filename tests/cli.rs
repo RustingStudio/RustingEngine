@@ -2043,8 +2043,8 @@ fn every_template_and_sample_builds_and_runs_headless() {
     let _ = std::fs::remove_dir_all(parent);
 }
 
-/// Runs `rusting determinism` on every sample game: debug, release, and
-/// release pinned to one CPU (one bevy and rayon worker thread) must give
+/// Runs `rusting determinism` on every sample game: debug twice, release,
+/// and release pinned to one CPU (one bevy and rayon worker thread) must give
 /// the same state hash on every tick.
 #[test]
 #[ignore = "builds every sample game in debug and release"]
@@ -2064,7 +2064,11 @@ fn every_sample_hashes_alike_in_debug_release_and_on_one_cpu() {
         let configurations =
             report["data"]["configurations"].as_array().unwrap();
         let names: Vec<_> = configurations.iter().map(|c| &c["name"]).collect();
-        assert_eq!(names, ["debug", "release", "release-one-cpu"], "{report}");
+        assert_eq!(
+            names,
+            ["debug", "debug-repeat", "release", "release-one-cpu"],
+            "{report}"
+        );
     }
 }
 

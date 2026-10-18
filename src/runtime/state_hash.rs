@@ -2,7 +2,7 @@
 //! Two runs with the same inputs must produce the same hash sequence;
 //! [`StateHashes`] keeps the recent ones for determinism checks and replays.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::{self, Write};
 
 use bevy_ecs::prelude::{Entity, Has, Or, Resource, With, World};
@@ -473,31 +473,42 @@ pub fn compare_runs(
 }
 
 /// First entity, in the first list's order, whose hash differs or that
-/// only one list has. Entities pair by scene ID when they have one, so two
-/// scene revisions that add or remove entities still line up, and by
-/// entity otherwise.
+/// only one list has. Entities pair by scene ID when both lists have that
+/// ID, so two scene revisions that add or remove entities still line up.
+/// Any other entity, such as one spawned at runtime with a fresh random
+/// scene ID, pairs by name and entity instead.
 #[must_use]
 pub fn first_divergent_entity(
     first: &[EntityStateHash],
     second: &[EntityStateHash],
 ) -> Option<DivergentEntity> {
-    let key = |entry: &EntityStateHash| match entry.scene_id {
-        Some(id) => (Some(id), 0),
-        None => (None, entry.entity),
+    let ids = |list: &[EntityStateHash]| -> BTreeSet<Uuid> {
+        list.iter().filter_map(|entry| entry.scene_id).collect()
+    };
+    let (first_ids, second_ids) = (ids(first), ids(second));
+    let key = |entry: &EntityStateHash, other_ids: &BTreeSet<Uuid>| match entry
+        .scene_id
+    {
+        Some(id) if other_ids.contains(&id) => (Some(id), None, 0),
+        _ => (None, entry.name.clone(), entry.entity),
     };
     let seconds: BTreeMap<_, u64> = second
         .iter()
-        .map(|entry| (key(entry), entry.hash))
+        .map(|entry| (key(entry, &first_ids), entry.hash))
         .collect();
-    let firsts: BTreeMap<_, u64> =
-        first.iter().map(|entry| (key(entry), entry.hash)).collect();
+    let firsts: BTreeMap<_, u64> = first
+        .iter()
+        .map(|entry| (key(entry, &second_ids), entry.hash))
+        .collect();
     let entry = first
         .iter()
-        .find(|entry| seconds.get(&key(entry)) != Some(&entry.hash))
+        .find(|entry| {
+            seconds.get(&key(entry, &second_ids)) != Some(&entry.hash)
+        })
         .or_else(|| {
             second
                 .iter()
-                .find(|entry| !firsts.contains_key(&key(entry)))
+                .find(|entry| !firsts.contains_key(&key(entry, &first_ids)))
         })?;
     Some(DivergentEntity {
         entity: entry.entity,
