@@ -661,8 +661,28 @@ position = prediction.reconcile(acked_tick, host_position, steer);
 
   The simulation keeps the reconciled `position`; only the drawn one
   lags, halving its error every half-life (100 ms here). A correction
-  longer than the snap distance (2 m here: a teleport or respawn) shows
-  at once. Never feed `drawn` back into `steer` or the host.
+  longer than the snap distance (2 m here) shows at once. Never feed
+  `drawn` back into `steer` or the host.
+- A teleport or respawn moves the object on purpose. Rebase the
+  prediction on the new state instead of rebuilding it, and drop the
+  drawing offset:
+
+  ```rust
+  // Between sending this tick's input and pushing it into `prediction`:
+  position = prediction.rebase(tick - 1, spawn_point, steer);
+  smoothing.teleport();
+  // On each host reply after that:
+  if !prediction.is_stale(acked_tick) {
+      position = prediction.reconcile(acked_tick, host_position, steer);
+  }
+  ```
+
+  `rebase` forgets the inputs up to its tick, keeps (and replays) newer
+  ones, and makes `is_stale` report replies the host sent before the
+  move, which still carry the old position. Move the host's copy to the
+  same state with its inputs up to that tick counted as applied.
+  `teleport` shows the object at its new position at once, however short
+  the move, so the snap distance only has to suit corrections.
 - A walking player needs no hand-written `steer`.
   `PlayerController::step` runs one tick of the same movement as
   `rusting.player_controller` from a `PlayerInput` instead of the local
