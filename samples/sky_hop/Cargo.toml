@@ -8,7 +8,15 @@ rusting_engine = { path = "../..", default-features = false, features = ["ui"] }
 
 [workspace]
 
-# Debug builds of the engine are too slow to play: optimize dependencies
-# and keep the game's own code quick to rebuild.
+# Debug builds of the engine are too slow to play: optimize dependencies.
 [profile.dev.package."*"]
 opt-level = 3
+
+# Lightly optimize the game's own code: ticks run several times faster
+# than at opt-level 0 and keep debug assertions and overflow checks.
+[profile.dev]
+opt-level = 1
+
+# Rebuild release games incrementally, in about half the time.
+[profile.release]
+incremental = true

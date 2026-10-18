@@ -3714,8 +3714,10 @@ pub fn fix_project(root: &Path, dry_run: bool) -> CliResult {
         }));
     }
     let cargo = root.join("Cargo.toml");
+    // Only a game's manifest: not an engine checkout or another workspace.
     let fast = std::fs::read_to_string(&cargo)
         .ok()
+        .filter(|_| root.join("project.json").is_file())
         .and_then(|text| with_fast_profiles(&text));
     if let Some(text) = fast {
         if !dry_run {
@@ -4753,15 +4755,22 @@ fn engine_hints(root: &Path, output: &str) -> Vec<Diagnostic> {
     hints
 }
 
+/// Runs `cargo <command>` in the project. `ship` (an export) turns off the
+/// incremental release builds new games set: they optimize the game's own
+/// code less.
 fn cargo(
     project: &OpenProject,
     command: &str,
     release: bool,
     target: Option<&str>,
     features: &[String],
+    ship: bool,
 ) -> Result<ProcessRun, CliResult> {
     let mut cargo = crate::project::cargo_command();
     cargo.arg(command);
+    if ship {
+        cargo.env("CARGO_INCREMENTAL", "0");
+    }
     if crate::runtime::lease::offline() {
         cargo.arg("--offline");
     }
@@ -5227,7 +5236,7 @@ pub fn check_project(root: &Path) -> CliResult {
     };
     // `cargo build`, not `cargo check`: the debug build is the one `run` and
     // `test` reuse, so checking first costs no second engine compile.
-    match cargo(&project, "build", false, None, &[]) {
+    match cargo(&project, "build", false, None, &[], false) {
         Ok(run) => {
             let mut result = CliResult::success(
                 json!({"root": project.root, "cargo": run.data()}),
@@ -5266,27 +5275,49 @@ fn outdated_agents(root: &Path) -> Option<Diagnostic> {
 /// keys it does not set added, or `None` when it sets them all or is not a
 /// workspace root (cargo ignores profiles elsewhere). A key goes into its
 /// table when the table exists, else the table is appended; a key the
-/// owner set keeps its value.
+/// owner set keeps its value. A manifest that sets profiles in a form this
+/// line matcher does not follow (`[profile]`, dotted or inline `profile`
+/// keys) is left alone. Line endings follow the file's.
 fn with_fast_profiles(manifest: &str) -> Option<String> {
-    let is_header = |line: &str, table: &str| {
-        line.split('#').next().unwrap_or("").trim() == table
+    // Comment and whitespace removed: `[ profile.dev ]` is `[profile.dev]`.
+    let bare = |line: &str| -> String {
+        line.split('#')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect()
     };
-    if !manifest.lines().any(|line| is_header(line, "[workspace]")) {
+    let bares: Vec<String> = manifest.lines().map(bare).collect();
+    if !bares.iter().any(|line| line == "[workspace]")
+        || bares.iter().any(|line| {
+            line == "[profile]"
+                || line.starts_with("profile.")
+                || line.starts_with("profile=")
+        })
+    {
         return None;
     }
+    let eol = if manifest.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut lines: Vec<String> = manifest.lines().map(str::to_owned).collect();
     let mut changed = false;
     for (table, key, line, comment) in crate::project::FAST_PROFILES {
-        match lines.iter().position(|l| is_header(l, table)) {
+        match lines.iter().position(|l| bare(l) == table) {
             Some(at) => {
+                let quotes: &[char] = &['"', '\''];
                 let set = lines[at + 1..]
                     .iter()
-                    .map(|l| l.trim_start())
+                    .map(|l| bare(l))
                     .take_while(|l| !l.starts_with('['))
                     .any(|l| {
-                        l.strip_prefix(key).is_some_and(|rest| {
-                            rest.trim_start().starts_with('=')
-                        })
+                        l.trim_start_matches(quotes)
+                            .strip_prefix(key)
+                            .is_some_and(|rest| {
+                                rest.trim_start_matches(quotes).starts_with('=')
+                            })
                     });
                 if !set {
                     lines.insert(at + 1, line.to_owned());
@@ -5294,12 +5325,13 @@ fn with_fast_profiles(manifest: &str) -> Option<String> {
                 }
             }
             None => {
-                lines.push(format!("\n{comment}{table}\n{line}"));
+                let comment = comment.replace('\n', eol);
+                lines.push(format!("{eol}{comment}{table}{eol}{line}"));
                 changed = true;
             }
         }
     }
-    changed.then(|| lines.join("\n") + "\n")
+    changed.then(|| lines.join(eol) + eol)
 }
 
 /// A `BUILD_PROFILE_SLOW` warning when the game's `Cargo.toml` lacks the
@@ -5312,8 +5344,8 @@ fn slow_cargo_profile(root: &Path) -> Option<Diagnostic> {
         severity: "warning",
         message: "Cargo.toml lacks `opt-level = 1` under [profile.dev] or \
                   `incremental = true` under [profile.release], so debug \
-                  ticks and release rebuilds are several times slower; \
-                  `rusting fix` adds the missing keys"
+                  ticks are several times slower and release rebuilds take \
+                  about twice as long; `rusting fix` adds the missing keys"
             .into(),
         file: Some(path),
         ..Diagnostic::default()
@@ -5548,7 +5580,7 @@ pub fn debug_game_project(root: &Path) -> CliResult {
         Ok(project) => project,
         Err(error) => return project_error(error, root),
     };
-    if let Err(result) = cargo(&project, "build", false, None, &[]) {
+    if let Err(result) = cargo(&project, "build", false, None, &[], false) {
         return result;
     }
     let executable = match crate::project::built_executable(
@@ -6043,7 +6075,7 @@ fn build_game(
     }
     let project =
         open_project(root).map_err(|error| project_error(error, root))?;
-    let build = cargo(&project, "build", release, None, &[])?;
+    let build = cargo(&project, "build", release, None, &[], false)?;
     let executable = crate::project::built_executable(
         &project.root,
         &project.root.join("Cargo.toml"),
@@ -6075,24 +6107,34 @@ pub fn default_jobs(cpus: usize) -> usize {
     (cpus / 4).clamp(1, 4)
 }
 
-/// Whether a scenario file sets any `budgets`: its tick times (and, to be
-/// safe, its counts) are checked, so it runs alone, not beside others. A
-/// file that does not parse has none; its run reports the error.
-fn scenario_has_budgets(path: &Path) -> bool {
+/// Whether a scenario file runs alone, not beside others: it sets any
+/// `budgets` (its tick times, and to be safe its counts, are checked), or
+/// it opens a Vulkan device (`gpu`, a `capture` or `expect_pixels` step),
+/// since several at once can crash the GPU driver. A file that does not
+/// parse runs with the others; its run reports the error.
+fn scenario_runs_alone(path: &Path) -> bool {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .is_some_and(|scenario| {
-            scenario["budgets"]
-                .as_object()
-                .is_some_and(|budgets| budgets.values().any(|v| !v.is_null()))
+            scenario["gpu"] == true
+                || scenario["budgets"].as_object().is_some_and(|budgets| {
+                    budgets.values().any(|v| !v.is_null())
+                })
+                || scenario["steps"].as_array().is_some_and(|steps| {
+                    steps.iter().any(|step| {
+                        step.get("capture").is_some()
+                            || step.get("expect_pixels").is_some()
+                    })
+                })
         })
 }
 
 /// Runs every `.json` scenario in `folder` and fails when any of them
 /// fails. The game is cooked and built once, before the first scenario,
 /// and every scenario runs that build. Up to `options.jobs` scenarios run
-/// at once; scenarios with `budgets` run one at a time before the rest.
+/// at once; scenarios with `budgets` or that use the GPU run one at a time
+/// before the rest.
 /// Results are listed in name order either way.
 pub fn test_game_folder(
     root: &Path,
@@ -6139,20 +6181,10 @@ pub fn test_game_folder(
         })
         .max(1);
     let (alone, together): (Vec<usize>, Vec<usize>) = (0..files.len())
-        .partition(|&index| jobs > 1 && scenario_has_budgets(&files[index]));
+        .partition(|&index| jobs > 1 && scenario_runs_alone(&files[index]));
     // The count that actually runs at once.
     let jobs = jobs.min(together.len()).max(1);
-    // Games sharing the CPUs take longer per tick; scale the time limits,
-    // the stall limit only when the caller set none.
-    if jobs > 1 {
-        options.timeout = options.timeout.map(|timeout| timeout * jobs as u32);
-        if std::env::var_os(crate::scenario::STALL_SECS_ENV).is_none() {
-            options.stall_secs.get_or_insert(
-                crate::scenario::DEFAULT_STALL_SECS * jobs as u64,
-            );
-        }
-    }
-    let run = |index: usize| {
+    let run = |options: &RunOptions, index: usize| {
         run_game_project(
             root,
             RunOptions {
@@ -6163,10 +6195,23 @@ pub fn test_game_folder(
     };
     let mut results: Vec<Option<CliResult>> =
         (0..files.len()).map(|_| None).collect();
-    // Budget runs go first, on a machine not yet busy from the others.
+    // Lone runs go first, on a machine not yet busy from the others.
     for &index in &alone {
-        results[index] = Some(run(index));
+        results[index] = Some(run(&options, index));
     }
+    // Games sharing the CPUs take longer per tick; scale the time limits,
+    // the stall limit only when the caller set none.
+    if jobs > 1 {
+        options.timeout = options
+            .timeout
+            .map(|timeout| timeout.saturating_mul(jobs as u32));
+        if std::env::var_os(crate::scenario::STALL_SECS_ENV).is_none() {
+            options.stall_secs.get_or_insert(
+                crate::scenario::DEFAULT_STALL_SECS * jobs as u64,
+            );
+        }
+    }
+    let options = &options;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let next = AtomicUsize::new(0);
     // Set when a worker panics, so the others start no new games.
@@ -6183,7 +6228,9 @@ pub fn test_game_folder(
                             break;
                         };
                         let result = std::panic::catch_unwind(
-                            std::panic::AssertUnwindSafe(|| run(index)),
+                            std::panic::AssertUnwindSafe(|| {
+                                run(options, index)
+                            }),
                         );
                         match result {
                             Ok(result) => done.push((index, result)),
@@ -6198,7 +6245,10 @@ pub fn test_game_folder(
             })
             .collect();
         for worker in workers {
-            for (index, result) in worker.join().unwrap() {
+            let done = worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            for (index, result) in done {
                 results[index] = Some(result);
             }
         }
@@ -6330,7 +6380,8 @@ pub fn check_game_determinism(root: &Path, ticks: u32) -> CliResult {
     };
     let mut reports = Vec::new();
     for config in &configs {
-        if let Err(result) = cargo(&project, "build", config.release, None, &[])
+        if let Err(result) =
+            cargo(&project, "build", config.release, None, &[], false)
         {
             return result;
         }
@@ -6478,7 +6529,7 @@ pub fn bisect_game_projects(
             Ok(project) => project,
             Err(error) => return project_error(error, root),
         };
-        if let Err(result) = cargo(&project, "build", false, None, &[]) {
+        if let Err(result) = cargo(&project, "build", false, None, &[], false) {
             return result;
         }
         let out_dir = project.root.join("build/bisect");
@@ -6692,7 +6743,7 @@ pub fn export_game_project(
     };
     let target = preset.target.as_deref();
     if let Err(result) =
-        cargo(&project, "build", true, target, &preset.features)
+        cargo(&project, "build", true, target, &preset.features, true)
     {
         return result;
     }
@@ -7512,10 +7563,23 @@ name=$(cat \"$RUSTING_TEST_SCENARIO\")
         ] {
             std::fs::write(tests.join(format!("{name}.json")), body).unwrap();
         }
-        assert!(scenario_has_budgets(&tests.join("d.json")));
-        assert!(scenario_has_budgets(&tests.join("e.json")));
-        assert!(!scenario_has_budgets(&tests.join("f.json")));
-        assert!(!scenario_has_budgets(&tests.join("missing.json")));
+        assert!(scenario_runs_alone(&tests.join("d.json")));
+        assert!(scenario_runs_alone(&tests.join("e.json")));
+        assert!(!scenario_runs_alone(&tests.join("f.json")));
+        assert!(!scenario_runs_alone(&tests.join("missing.json")));
+        // Scenarios that open a Vulkan device run alone too.
+        for (name, body) in [
+            ("gpu", r#"{"gpu": true}"#),
+            ("capture", r#"{"steps": [{"tick": 1, "capture": "a.png"}]}"#),
+            (
+                "pixels",
+                r#"{"steps": [{"expect_pixels": {"stddev_min": 1}}]}"#,
+            ),
+        ] {
+            let path = root.join(format!("{name}.json"));
+            std::fs::write(&path, body).unwrap();
+            assert!(scenario_runs_alone(&path), "{name}");
+        }
         let game = root.join("game");
         std::fs::write(
             &game,
@@ -7540,6 +7604,8 @@ s=\"$RUSTING_TEST_SCENARIO\"; name=$(basename \"$s\" .json)
         let options = RunOptions {
             built: Some((root.clone(), game)),
             jobs: Some(3),
+            // `a` sleeps 3 s: it passes only because the limit grows to 6 s.
+            timeout: Some(Duration::from_secs(2)),
             ..RunOptions::default()
         };
         let result = test_game_folder(&root, &tests, options);
@@ -7561,11 +7627,13 @@ s=\"$RUSTING_TEST_SCENARIO\"; name=$(basename \"$s\" .json)
         assert_eq!(passed, [true, false, true, true, true, true]);
         assert!(result.diagnostics[0].message.contains("no"));
         // The budget ones ran alone first, then the rest at once, so the
-        // quick ones finished before `a`; the stall limit grew with the jobs.
+        // quick ones finished before `a`; the stall limit grew with the jobs
+        // only for the ones that ran at once.
         let finished = std::fs::read_to_string(root.join("runs")).unwrap();
         let order: Vec<_> = finished.lines().collect();
         if std::env::var_os(crate::scenario::STALL_SECS_ENV).is_none() {
-            assert!(order.iter().all(|line| line.ends_with(" 180")));
+            assert_eq!(order[..2], ["d ", "e "], "{finished}");
+            assert!(order[2..].iter().all(|line| line.ends_with(" 180")));
         }
         let order: Vec<_> =
             order.iter().map(|line| &line[..1]).collect::<Vec<_>>();
@@ -7777,11 +7845,33 @@ name=$(cat \"$RUSTING_TEST_SCENARIO\")
         assert_eq!(with_fast_profiles(set), None);
         // A workspace member's profiles are ignored by cargo: left alone.
         assert_eq!(with_fast_profiles("[package]\nname = \"g\"\n"), None);
+        // CRLF stays CRLF on every line, the added ones too.
+        let crlf = with_fast_profiles(&old.replace('\n', "\r\n")).unwrap();
+        assert_eq!(crlf, fixed.replace('\n', "\r\n"));
+        // Spaced headers and quoted keys count; forms the matcher does not
+        // follow are left alone rather than given duplicate tables.
+        let spaced = "[workspace]\n[ profile.dev ]\n\"opt-level\" = 0\n[profile.release]\nincremental=false\n";
+        assert_eq!(with_fast_profiles(spaced), None);
+        for odd in [
+            "[workspace]\n[profile]\ndev.opt-level = 0\n",
+            "[workspace]\nprofile.dev.opt-level = 0\n",
+            "[workspace]\nprofile = { dev = { opt-level = 0 } }\n",
+        ] {
+            assert_eq!(with_fast_profiles(odd), None, "{odd}");
+        }
 
         let root = std::env::temp_dir()
             .join(format!("rusting-profiles-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("Cargo.toml"), old).unwrap();
+        // Not a game (no project.json), such as an engine checkout: the
+        // manifest stays as it is.
+        let _ = fix_project(&root, false);
+        assert_eq!(
+            std::fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+            old
+        );
+        std::fs::write(root.join("project.json"), "{}").unwrap();
         let code = slow_cargo_profile(&root).unwrap().code;
         assert_eq!(code, "BUILD_PROFILE_SLOW");
         let dry = fix_project(&root, true);

@@ -598,11 +598,12 @@ build, several at once: `--jobs N` sets how many (by default a quarter of
 the CPUs, from 1 to 4, since each game already uses several threads), and
 `--jobs 1` runs them one at a time. Results are listed in name order either
 way. A scenario with `budgets` runs alone before the others, so other games
-do not slow its ticks. While several run at once, `--timeout` (which applies
-to each scenario) and the stall limit are multiplied by their number, the
-stall limit only when `RUSTING_TEST_STALL_SECS` is unset; rendering
-scenarios share the GPU, and `--stderr` lines from different scenarios
-interleave. `build/scenario-report.json` holds the report of the scenario
+do not slow its ticks, and so does one that uses the GPU (`gpu`, `capture`
+or `expect_pixels`), since several Vulkan games at once can crash the
+driver. While several run at once, `--timeout` (which applies to each
+scenario) and the stall limit are multiplied by their number, the stall
+limit only when `RUSTING_TEST_STALL_SECS` is unset, and `--stderr` lines
+from different scenarios interleave. `build/scenario-report.json` holds the report of the scenario
 that finished last, and is removed when that one wrote none.
 
 A scenario stops at its first failed check. To list every failed check,
