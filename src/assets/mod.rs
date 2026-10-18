@@ -1387,6 +1387,11 @@ pub struct MaterialAsset {
     /// Gets darker and shinier as `GameScene::set_wetness` rises, for
     /// decks, sails and rocks in the rain. Off by default.
     pub wettable: bool,
+    /// Draws the back faces too, lit as if they faced the viewer, and casts
+    /// shadows from both sides: a single quad for a leaf, a plant or a
+    /// water surface seen from below. Off by default, so back faces are
+    /// culled; glTF's `doubleSided` sets it.
+    pub double_sided: bool,
     /// Terrain paint: the base-color texture is an array of four layers
     /// blended by the vertex color's RGBA weights, and the normal texture,
     /// if any, an array of their normals (rgb) and roughness (alpha). Set
@@ -1433,6 +1438,7 @@ impl Default for MaterialAsset {
             uv_offset: [0.0; 2],
             flat_shading: false,
             wettable: false,
+            double_sided: false,
             splat: false,
             splat_scale: [1.0; 4],
             shader: String::new(),
@@ -2133,6 +2139,7 @@ impl AssetServer {
                         emissive: gltf_material.emissive_factor(),
                         metallic: pbr.metallic_factor(),
                         roughness: pbr.roughness_factor(),
+                        double_sided: gltf_material.double_sided(),
                         base_color_texture,
                         normal_texture,
                         metallic_roughness_texture,
@@ -4185,7 +4192,8 @@ mod tests {
               "materials": [{
                 "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
                 "emissiveTexture": {"index": 1},
-                "alphaMode": "MASK", "alphaCutoff": 0.25}],
+                "alphaMode": "MASK", "alphaCutoff": 0.25,
+                "doubleSided": true}],
               "meshes": [{"primitives": [
                 {"attributes": {"POSITION": 0}, "material": 0}]}]
             }"#,
@@ -4197,6 +4205,7 @@ mod tests {
 
         let material = server.materials.get(imported[0].material).unwrap();
         assert_eq!(material.alpha_mode, AlphaMode::Mask { cutoff: 0.25 });
+        assert!(material.double_sided);
         let sampled = material.base_color_texture.unwrap();
         let default = material.emissive_texture.unwrap();
         assert_ne!(

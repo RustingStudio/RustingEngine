@@ -1024,6 +1024,7 @@ fn draw_material(
     );
     widgets::color(ui, "Emissive", &mut material.emissive);
     widgets::checkbox(ui, "Flat Shading", &mut material.flat_shading);
+    widgets::checkbox(ui, "Double Sided", &mut material.double_sided);
     widgets::drag(
         ui,
         "Sway",

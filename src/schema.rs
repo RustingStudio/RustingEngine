@@ -692,7 +692,8 @@ const ENTITY_SECTIONS: &[Section] = &[
                 "base_color_texture": null, "normal_texture": null,
                 "metallic_roughness_texture": null, "occlusion_texture": null,
                 "emissive_texture": null,
-                "sway": {"amplitude": 0.0, "frequency": 0.0, "height": 0.0}
+                "sway": {"amplitude": 0.0, "frequency": 0.0, "height": 0.0},
+                "double_sided": false
             }},
             "cast_shadows": true, "receive_shadows": true
         }),
@@ -711,6 +712,7 @@ const ENTITY_SECTIONS: &[Section] = &[
             field("/material/Inline/uv_scale", "", "[u, v]", "optional, default [1, 1]; texture repeats per face, [8, 4] tiles a long floor"),
             field("/material/Inline/uv_offset", "", "[u, v]", "optional, default [0, 0]; texture shift in whole-texture units"),
             field("/material/Inline/flat_shading", "", "", "optional, default false; light each triangle with its face normal for a faceted low-poly look"),
+            field("/material/Inline/double_sided", "", "", "optional, default false; draw back faces too, lit as if they faced the viewer, and cast shadows from both sides: one quad for a leaf or plant, water seen from below"),
             field("/material/Inline/base_color_texture", "path relative to the scene file", "", "a plain string such as \"../assets/textures/crate.png\", not {\"$asset\": ...}; null for none; same for the other texture slots"),
             field("/material/Inline/normal_texture", "path relative to the scene file", "", ""),
             field("/material/Inline/metallic_roughness_texture", "path relative to the scene file", "", "glTF layout: roughness in G, metallic in B"),

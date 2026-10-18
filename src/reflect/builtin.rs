@@ -1884,6 +1884,9 @@ crate::reflect! {
         wettable: bool {
             doc: "Darker and shinier as the global wetness (GameScene::set_wetness) rises.",
         },
+        double_sided: bool {
+            doc: "Draw back faces too, lit as if they faced the viewer, and cast shadows from both sides.",
+        },
         splat: bool {
             doc: "Terrain paint: blend the base-color array's four layers by the vertex color.",
         },

@@ -47,6 +47,12 @@ Do this after the game works and before calling it done.
   such as water. Pair it with `scene.set_hard_shadows(true)` (or Hard
   shadows in the editor's project settings) for crisp one-tap shadow
   edges.
+- **Leaves, plants and water from below.** Back faces are culled, so a
+  single quad vanishes from behind. Set `double_sided: true` on its
+  material to draw both sides: back faces are lit as if they faced the
+  viewer and cast shadows too. It works with every `alpha_mode`, so a
+  masked plant quad or a blended water surface shows from both sides.
+  glTF's `doubleSided` sets it on import.
 - **Vertex colors.** Each `MeshVertex` has a linear RGBA `color`
   (white by default) that multiplies the material's base color, so a
   generated mesh can fade from shallow to deep water without a gradient

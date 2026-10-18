@@ -468,7 +468,9 @@ void main() {
     // derivatives are undefined once a pixel of the 2x2 quad has left, and
     // some drivers then return garbage.
     vec3 face = cross(dFdx(v_world_position), dFdy(v_world_position));
-    vec3 normal = normalize(v_normal);
+    // Back faces, drawn only for double-sided materials, face the viewer.
+    vec3 vertex_normal = normalize(gl_FrontFacing ? v_normal : -v_normal);
+    vec3 normal = vertex_normal;
     // Flat shading: the triangle's face normal, turned to the side the
     // vertex normal points to. A sliver too thin to give one keeps the
     // vertex normal instead of normalizing zero into NaN.
@@ -477,13 +479,17 @@ void main() {
         normal = dot(face, normal) < 0.0 ? -face : face;
     }
     if (v_surface.z > 0.5) {
+        // The tangent frame is built on the front side; a back face shows
+        // the front's bumps turned toward the viewer.
+        float side = gl_FrontFacing ? 1.0 : -1.0;
+        vec3 front = normal * side;
         vec3 tangent = normalize(
-            v_tangent.xyz - normal * dot(normal, v_tangent.xyz)
+            v_tangent.xyz - front * dot(front, v_tangent.xyz)
         );
-        vec3 bitangent = cross(normal, tangent) * v_tangent.w;
+        vec3 bitangent = cross(front, tangent) * v_tangent.w;
         vec3 sampled = (terrain
             ? terrain_bump.xyz : texture(normal_texture, v_uv).xyz) * 2.0 - 1.0;
-        normal = normalize(mat3(tangent, bitangent, normal) * sampled);
+        normal = side * normalize(mat3(tangent, bitangent, front) * sampled);
     }
     vec3 view_dir = camera.eye.w > 0.5
         ? normalize(camera.eye.xyz - v_world_position)
@@ -558,7 +564,7 @@ void main() {
     }
     float alpha = v_alpha.x == 2u ? base_color.a : 1.0;
     base_color.rgb = paint_decals(base_color.rgb, s.roughness,
-        v_world_position, normalize(v_normal));
+        v_world_position, vertex_normal);
     // Opacity 0 draws nothing: reflections are not scaled by alpha, so a
     // fully clear surface would otherwise still show a faint mirror.
     if (v_alpha.x == 2u && alpha <= 0.0 && v_transmission.x <= 0.0) {
@@ -721,7 +727,7 @@ void main() {
             continue;
         }
         if (index + 1u == camera.light_info.y && (v_alpha.z & 2u) != 0u) {
-            attenuation *= shadow_factor(normalize(v_normal));
+            attenuation *= shadow_factor(vertex_normal);
         }
         float n_dot_l = max(dot(normal, to_light), 0.0);
         if (n_dot_l <= 0.0) {
