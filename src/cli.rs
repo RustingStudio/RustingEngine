@@ -6923,6 +6923,8 @@ pub struct CaptureOptions {
     /// Yaw and pitch in radians for the `at` camera (`--look YAW,PITCH`);
     /// zero faces -Z and positive pitch looks up.
     pub look: Option<[f32; 2]>,
+    /// With `--game`, builds the game optimized (`--release`).
+    pub release: bool,
 }
 
 /// `rusting capture --game`: builds the project that holds `path` and
@@ -6961,6 +6963,7 @@ pub fn capture_game(path: &Path, options: &CaptureOptions) -> CliResult {
         root,
         RunOptions {
             scenario: Some(file),
+            release: options.release,
             ..RunOptions::default()
         },
     );
@@ -7891,6 +7894,7 @@ mod hint_tests {
             at: None,
             look_at: None,
             look: None,
+            release: false,
         };
         let result =
             super::capture_game(&dir.join("scenes/main.rscene"), &options);

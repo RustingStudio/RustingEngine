@@ -855,6 +855,7 @@ fn run_command(args: &[String]) -> CliResult {
                 at: None,
                 look_at: None,
                 look: None,
+                release: false,
             };
             let floats = |value: &str| {
                 value
@@ -876,6 +877,10 @@ fn run_command(args: &[String]) -> CliResult {
                 }
                 if *flag == "--game" {
                     game = true;
+                    continue;
+                }
+                if *flag == "--release" {
+                    options.release = true;
                     continue;
                 }
                 let value = flags.next().copied();
@@ -932,6 +937,9 @@ fn run_command(args: &[String]) -> CliResult {
                 && (options.look_at.is_some() || options.look.is_some())
             {
                 return usage("--look-at and --look need --at X,Y,Z");
+            }
+            if options.release && !game {
+                return usage("--release needs --game");
             }
             if game {
                 if !options.picks.is_empty()
@@ -1943,6 +1951,25 @@ mod tests {
         };
         assert_ne!(jobs("2").diagnostics[0].code, "CLI_USAGE");
         assert!(jobs("0").diagnostics[0].message.contains("--jobs requires"));
+    }
+
+    #[test]
+    fn capture_takes_release_only_with_game() {
+        let capture = |flags: &[&str]| {
+            let mut args: Vec<String> =
+                vec!["capture".into(), "/no/such/main.rscene".into()];
+            args.push("shot.png".into());
+            args.extend(flags.iter().map(|flag| flag.to_string()));
+            execute(&args)
+        };
+        // Accepted: it fails later, on the missing project.
+        let result = capture(&["--game", "--release"]);
+        assert_eq!(result.diagnostics[0].code, "PROJECT_MISSING_FILE");
+        let result = capture(&["--release"]);
+        assert_eq!(result.diagnostics[0].code, "CLI_USAGE");
+        assert!(result.diagnostics[0]
+            .message
+            .contains("--release needs --game"));
     }
 
     #[test]

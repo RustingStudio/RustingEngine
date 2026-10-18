@@ -648,7 +648,8 @@ add the `mod` line and call it reports to `src/main.rs` (`rusting recipe list`).
 - `"contact_sheet": "shots/sheet.png"` in a scenario also writes one image with every `capture`
   frame in a grid, each labelled with its tick: one image shows motion.
 - `rusting capture` renders the scene file without running game code;
-  for a state the code creates, add a `capture` step to a scenario.
+  for a state the code creates, add `--game` (and `--release` for a heavy
+  game) or a `capture` step in a scenario.
   `--at X,Y,Z --look-at X,Y,Z` (or `--look YAW,PITCH`) shoots from any
   point without adding a camera to the scene.
 - `expect` takes `equals`, `not_equals`, `greater_than`, `less_than` or
