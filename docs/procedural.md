@@ -14,8 +14,8 @@ shows one, with its value range.
 ## Random streams
 
 A `RandomStream` draws a sequence of values from one seed. Take the seed
-from the run's `RandomSeed`, so `rusting run --seed N` and scenario seeds
-change the level too:
+from the run's `RandomSeed`, so `rusting run --seed N`, scenario seeds and
+`"seed": N` in `project.json` (the default for both) change the level too:
 
 ```rust
 use rusting_engine::procgen::RandomStream;
@@ -135,6 +135,10 @@ time: `scene.create_mesh(road.asset())` returns a handle, and
 `scene.spawn_mesh("Road", transform, handle, material)` creates an object
 that draws it. `scene.edit_mesh(handle, |mesh| ...)` changes the mesh in
 place, and every object that draws it shows the change on the next frame.
+`scene.remove_mesh(handle)` frees it once its objects are despawned; an
+object still drawing a removed mesh shows the fallback cube. It frees only
+meshes game code made, and returns false for a built-in primitive or a mesh
+loaded from a file.
 A vertex's `color` multiplies the material's base color;
 `rusting docs show api/MeshAsset` lists the fields. A `TriangleMesh` collider
 on the same entity collides with the exact surface (for fixed geometry); a

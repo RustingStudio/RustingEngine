@@ -507,6 +507,11 @@ fn run_command(args: &[String]) -> CliResult {
                         Some(Ok(ticks)) => options.headless_ticks = Some(ticks),
                         _ => return usage("--ticks requires a tick count"),
                     },
+                    "--realtime" => options.realtime = true,
+                    "--out" => match flags.next() {
+                        Some(path) => options.out = Some(path.into()),
+                        _ => return usage("--out requires a file"),
+                    },
                     "--seed" => match flags.next().map(|v| v.parse()) {
                         Some(Ok(seed)) => options.seed = Some(seed),
                         _ => return usage("--seed requires a whole number"),
@@ -1915,6 +1920,23 @@ mod tests {
             "a.json".into(),
             "--keep-going".into(),
         ]);
+        assert_ne!(result.diagnostics[0].code, "CLI_USAGE");
+    }
+
+    #[test]
+    fn out_and_realtime_need_a_ticks_run() {
+        let run = |flags: &[&str]| {
+            let mut args = vec!["run".to_string(), "/no/such".to_string()];
+            args.extend(flags.iter().map(|flag| flag.to_string()));
+            execute(&args)
+        };
+        let result = run(&["--realtime"]);
+        assert_eq!(result.diagnostics[0].code, "CLI_USAGE");
+        assert!(result.diagnostics[0].message.contains("add --ticks N"));
+        let result = run(&["--out"]);
+        assert!(result.diagnostics[0].message.contains("--out requires"));
+        // Accepted: the run fails later, on the missing project.
+        let result = run(&["--ticks", "5", "--out", "x.rscene", "--realtime"]);
         assert_ne!(result.diagnostics[0].code, "CLI_USAGE");
     }
 

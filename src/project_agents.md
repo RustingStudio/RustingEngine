@@ -54,7 +54,8 @@ command takes `--json` for output a program can read.
    checklist in `rusting docs show guide/look-and-feel` (lighting, palette,
    HUD, shapes, free CC0 models with `rusting scene add-model`).
 7. `rusting run` opens the game window. `--ticks N` runs it headless and
-   saves the end state to `build/final.rscene`; inspect it with
+   saves the end state to `build/final.rscene` (`--out FILE` picks
+   another file, `--realtime` paces the ticks to real time); inspect it with
    `rusting scene query build/final.rscene --json`. Game output (`eprintln!`)
    is in the `--json` result under `game.stderr`; `--stderr` on `run` or
    `test` also prints it while the game runs.
@@ -228,7 +229,7 @@ Every `GameScene` call by need, generated from the API index
 | dialogue | `start_dialogue(name)`, `dialogue_line(name)`, `advance_dialogue(name, choice)` |
 | tiles, fields | `tile(map, position)`, `set_tile(map, position, character)`, `set_field(name, path, value)` |
 | GPU bodies | `apply_gpu_physics_to_class(class, settings)`, `watch_gpu_class(class, rule)`, `watch_gpu_object(name, rule)`, `set_gpu_condition_shaders(shaders)`, `gpu_events(name)`, `gpu_state(name)`, `count_gpu_bodies_in_box(class, min, max)`, `gpu_command(name, command)` |
-| other | `create_mesh(mesh)`, `edit_mesh(handle, edit)`, `spawn_mesh(name, transform, mesh, material)`, `set_cursor_captured(captured)`, `mouse_motion()`, `rebind_device(action, inputs)`, `generate_ragdoll(name, total_mass)`, `set_kill_y(y)`, `set_physics_substeps(substeps)`, `set_gpu_axis_lock(locks)`, `fell_out()` |
+| other | `create_mesh(mesh)`, `edit_mesh(handle, edit)`, `remove_mesh(handle)`, `spawn_mesh(name, transform, mesh, material)`, `set_cursor_captured(captured)`, `mouse_motion()`, `rebind_device(action, inputs)`, `generate_ragdoll(name, total_mass)`, `set_kill_y(y)`, `set_physics_substeps(substeps)`, `set_gpu_axis_lock(locks)`, `fell_out()` |
 | on `object(name)` | `entity()`, `position()`, `set_position(position)`, `move_by(offset)`, `move_x(distance)`, `move_y(distance)`, `move_z(distance)`, `rotation()`, `scale()`, `set_rotation(rotation)`, `look_at(target)`, `rotate_by(rotation)`, `rotate_x(rotation)`, `rotate_y(rotation)`, `rotate_z(rotation)`, `set_scale(scale)` |
 <!-- api-table:end -->
 

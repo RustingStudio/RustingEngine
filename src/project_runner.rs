@@ -832,6 +832,27 @@ impl GameScene<'_> {
         true
     }
 
+    /// Frees a mesh from [`Self::create_mesh`], such as an emptied terrain
+    /// chunk's; the renderer drops its GPU copy on the next frame. Despawn
+    /// the objects that draw it first, or point them at another mesh: one
+    /// still drawing a removed mesh shows the fallback cube. Returns false,
+    /// removing nothing, when the handle is unknown or already removed, or
+    /// names a built-in primitive or a mesh loaded from a file, which other
+    /// objects share.
+    pub fn remove_mesh(
+        &mut self,
+        handle: crate::assets::Handle<crate::assets::MeshAsset>,
+    ) -> bool {
+        let mut assets = self.world.resource_mut::<AssetServer>();
+        if handle == assets.fallback_mesh
+            || assets.primitive_for_handle(handle).is_some()
+            || assets.meshes.path(handle).is_some()
+        {
+            return false;
+        }
+        assets.meshes.remove(handle).is_ok()
+    }
+
     /// Creates one visible object drawing `mesh` with `material`, under a
     /// unique object name. Panics when a live object has the name.
     pub fn spawn_mesh(
@@ -1674,7 +1695,8 @@ impl GameScene<'_> {
         self.world.get::<crate::runtime::ObjectState>(entity)
     }
 
-    /// The run's seed: a scenario's `seed`, `rusting run --seed`, or 0.
+    /// The run's seed: a scenario's `seed`, `rusting run --seed`, the
+    /// `seed` in `project.json`, or 0, in that order.
     /// Use it for things that must not change with the tick, such as a
     /// level layout generated once.
     #[must_use]
@@ -4634,12 +4656,7 @@ fn load_project_runtime<P: Plugin>(
     runtime.add_plugin(HybridPhysicsPlugin)?;
     runtime.add_plugin(RenderExtractPlugin)?;
     runtime.add_plugin(plugin)?;
-    let folder = scene_path
-        .ancestors()
-        .skip(1)
-        .find(|folder| folder.join("project.json").is_file())
-        .or_else(|| scene_path.parent())
-        .unwrap_or(Path::new("."));
+    let folder = project_folder(scene_path);
     match load_scene(runtime.world_mut(), scene_path, SceneLoadMode::Replace) {
         // A `rusting` CLI built from another engine version cooks a layout
         // this game cannot read. When the source scene is there (a dev
@@ -4678,32 +4695,49 @@ fn load_project_runtime<P: Plugin>(
     request_project_window(runtime.world_mut(), folder);
     apply_ui_theme(runtime.world_mut(), folder)?;
     runtime.insert_resource(ProjectFolder(folder.to_path_buf()));
-    apply_seed(
-        runtime.world_mut(),
-        std::env::var_os(crate::project::SEED_ENV),
-    )?;
+    if let Some(seed) =
+        run_seed(folder, std::env::var_os(crate::project::SEED_ENV))?
+    {
+        runtime.insert_resource(crate::runtime::RandomSeed(seed));
+    }
     crate::runtime::check_determinism(runtime.world_mut())?;
     Ok(runtime)
 }
 
-/// Starts the game's random streams from `seed`, the value of
-/// [`crate::project::SEED_ENV`], when it is set.
-fn apply_seed(
-    world: &mut World,
-    seed: Option<std::ffi::OsString>,
-) -> Result<(), String> {
-    let Some(seed) = seed else {
-        return Ok(());
-    };
-    let seed =
-        seed.to_str()
+/// The folder holding the game's `project.json` above `scene_path`, or
+/// the scene's own folder when there is none.
+fn project_folder(scene_path: &Path) -> &Path {
+    scene_path
+        .ancestors()
+        .skip(1)
+        .find(|folder| folder.join("project.json").is_file())
+        .or_else(|| scene_path.parent())
+        .unwrap_or(Path::new("."))
+}
+
+/// The seed a run starts its random streams from: `env`, the value of
+/// [`crate::project::SEED_ENV`] (`rusting run --seed`), else the `seed` in
+/// `folder`'s `project.json`; `None` keeps the default of 0. A scenario's
+/// own `seed` and a replay's recorded one replace it later.
+fn run_seed(
+    folder: &Path,
+    env: Option<std::ffi::OsString>,
+) -> Result<Option<u64>, String> {
+    if let Some(seed) = env {
+        return seed
+            .to_str()
             .and_then(|seed| seed.parse().ok())
+            .map(Some)
             .ok_or(format!(
                 "{} must be a whole number",
                 crate::project::SEED_ENV
-            ))?;
-    world.insert_resource(crate::runtime::RandomSeed(seed));
-    Ok(())
+            ));
+    }
+    let project = std::fs::read(folder.join("project.json")).ok();
+    let project = project.and_then(|bytes| {
+        serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+    });
+    Ok(project.and_then(|project| project["seed"].as_u64()))
 }
 
 /// Asks for the `window` size in the folder's `project.json`, if any. The
@@ -5980,7 +6014,8 @@ pub fn run_project<P: Plugin>(
 /// With [`crate::project::STATE_HASH_OUT_ENV`] set, writes the run's
 /// [`crate::runtime::StateHashReport`] to that file. With
 /// [`crate::project::FINAL_SCENE_OUT_ENV`] set, saves the scene as it stands
-/// after the last tick to that file.
+/// after the last tick to that file. With [`crate::project::REALTIME_ENV`]
+/// set, runs one tick per fixed step of real time, as a played game does.
 ///
 /// # Arguments
 /// * `scene_path` - Path to cooked `.rscene.bin` data.
@@ -5991,21 +6026,41 @@ pub fn run_project_headless<P: Plugin>(
     plugin: P,
     ticks: u32,
 ) -> Result<(), Box<dyn Error>> {
-    let (mut runtime, report, elapsed) =
-        simulate_timed(scene_path.into(), plugin, ticks)?;
+    run_headless(
+        scene_path.into(),
+        plugin,
+        ticks,
+        std::env::var_os(crate::project::REALTIME_ENV).is_some(),
+        std::env::var_os(crate::project::FINAL_SCENE_OUT_ENV)
+            .map(PathBuf::from),
+        std::env::var_os(crate::project::STATE_HASH_OUT_ENV).map(PathBuf::from),
+    )
+}
+
+/// [`run_project_headless`] with its environment variables already read.
+fn run_headless<P: Plugin>(
+    scene_path: PathBuf,
+    plugin: P,
+    ticks: u32,
+    realtime: bool,
+    final_scene_out: Option<PathBuf>,
+    state_hash_out: Option<PathBuf>,
+) -> Result<(), Box<dyn Error>> {
+    let (mut runtime, report, busy) =
+        simulate_timed(scene_path, plugin, ticks, realtime)?;
     eprintln!(
         "{} {:.3}",
         crate::project::TICK_TIME_MARKER,
-        elapsed.as_secs_f64() * 1000.0 / f64::from(ticks.max(1))
+        busy.as_secs_f64() * 1000.0 / f64::from(ticks.max(1))
     );
-    if let Some(path) = std::env::var_os(crate::project::FINAL_SCENE_OUT_ENV) {
+    if let Some(path) = final_scene_out {
         crate::runtime::save_scene_state(
             runtime.world_mut(),
             path,
             format!("after tick {ticks}"),
         )?;
     }
-    if let Some(path) = std::env::var_os(crate::project::STATE_HASH_OUT_ENV) {
+    if let Some(path) = state_hash_out {
         std::fs::write(path, serde_json::to_vec(&report)?)?;
     }
     Ok(())
@@ -6119,16 +6174,18 @@ pub fn simulate_project_headless<P: Plugin>(
     ticks: u32,
 ) -> Result<(App, crate::runtime::StateHashReport), Box<dyn Error>> {
     let (runtime, report, _) =
-        simulate_timed(scene_path.into(), plugin, ticks)?;
+        simulate_timed(scene_path.into(), plugin, ticks, false)?;
     Ok((runtime, report))
 }
 
 /// [`simulate_project_headless`] plus the wall time of the tick loop alone,
-/// without the scene load.
+/// without the scene load. `realtime` starts tick `n` no sooner than `n`
+/// fixed steps after the first.
 fn simulate_timed<P: Plugin>(
     scene_path: PathBuf,
     plugin: P,
     ticks: u32,
+    realtime: bool,
 ) -> Result<
     (App, crate::runtime::StateHashReport, std::time::Duration),
     Box<dyn Error>,
@@ -6149,7 +6206,15 @@ fn simulate_timed<P: Plugin>(
     let delta = runtime.world().resource::<FrameTime>().fixed_delta;
     let mut hashes = Vec::with_capacity(ticks as usize);
     let start = Instant::now();
-    for _ in 0..ticks {
+    // Time spent waiting for a real-time tick is not time the ticks cost.
+    let mut slept = std::time::Duration::ZERO;
+    for tick in 0..ticks {
+        if realtime {
+            let due = start + delta * tick;
+            let before = Instant::now();
+            std::thread::sleep(due.saturating_duration_since(before));
+            slept += before.elapsed();
+        }
         runtime.update(delta)?;
         // As the windowed loop does, so a press game code injects is
         // "just pressed" for one update only.
@@ -6168,7 +6233,7 @@ fn simulate_timed<P: Plugin>(
                 .and_then(|recorded| recorded.recent.back().copied()),
         );
     }
-    let elapsed = start.elapsed();
+    let elapsed = start.elapsed().saturating_sub(slept);
     let entities =
         crate::runtime::named_entity_state_hashes(runtime.world_mut());
     let report = crate::runtime::StateHashReport {
@@ -6188,14 +6253,27 @@ pub fn run_project_scenario<P: Plugin>(
     scenario_path: PathBuf,
     report_path: Option<PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut scenario: crate::scenario::Scenario =
-        serde_json::from_str(&std::fs::read_to_string(&scenario_path)?)?;
+    let scene_path = scene_path.into();
+    let text = std::fs::read_to_string(&scenario_path)?;
+    let mut scenario: crate::scenario::Scenario = serde_json::from_str(&text)?;
+    // A scenario without its own `seed` runs with the run's seed.
+    if serde_json::from_str::<serde_json::Value>(&text)?
+        .get("seed")
+        .is_none()
+    {
+        let folder = project_folder(&scene_path);
+        if let Some(seed) =
+            run_seed(folder, std::env::var_os(crate::project::SEED_ENV))?
+        {
+            scenario.seed = seed;
+        }
+    }
     scenario.update_golden =
         std::env::var_os(crate::scenario::UPDATE_GOLDEN_ENV).is_some();
     scenario.keep_going |=
         std::env::var_os(crate::scenario::KEEP_GOING_ENV).is_some();
     start_stall_watchdog(&scenario, report_path.clone());
-    let mut runtime = load_project_runtime(&scene_path.into(), plugin)?;
+    let mut runtime = load_project_runtime(&scene_path, plugin)?;
     let base = scenario_path.parent().unwrap_or(Path::new("."));
     let report = crate::scenario::run_scenario(&mut runtime, &scenario, base);
     let text = serde_json::to_string_pretty(&report)?;
@@ -7284,6 +7362,43 @@ mod tests {
     }
 
     #[test]
+    fn a_realtime_headless_run_paces_ticks_to_the_fixed_step() {
+        let directory = std::env::temp_dir()
+            .join(format!("rusting-realtime-{}", uuid::Uuid::new_v4()));
+        let source = directory.join("main.rscene");
+        let cooked = directory.join("build/main.rscene.bin");
+        std::fs::create_dir_all(directory.join("build")).unwrap();
+        let mut editor = App::new();
+        editor.add_plugin(AssetPlugin).unwrap();
+        crate::runtime::save_scene(editor.world_mut(), &source, "main")
+            .unwrap();
+        crate::runtime::cook_scene(&source, &cooked).unwrap();
+        fn idle(_: &mut GameScene<'_>, _: &FrameTime) {}
+        let plugin = SimpleGamePlugin {
+            update: idle,
+            tick: None,
+            components: None,
+        };
+        let started = Instant::now();
+        let (runtime, _, busy) =
+            simulate_timed(cooked.clone(), plugin, 6, true).unwrap();
+        let elapsed = started.elapsed();
+        let delta = runtime.world().resource::<FrameTime>().fixed_delta;
+        // Tick 5 starts no sooner than five fixed steps after tick 0.
+        assert!(elapsed >= delta * 5, "{elapsed:?} < 5 x {delta:?}");
+        // The tick time leaves out the waits, so it is not one fixed step.
+        assert!(busy < delta * 5, "{busy:?} counts the waits");
+        // The run that reads RUSTING_REALTIME and the end-state path paces
+        // its ticks too and saves where it is told.
+        let out = directory.join("clients/one.rscene");
+        let started = Instant::now();
+        run_headless(cooked, plugin, 3, true, Some(out.clone()), None).unwrap();
+        assert!(started.elapsed() >= delta * 2);
+        assert!(out.is_file(), "the end state goes to the given path");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
     fn headless_simulation_clears_a_press_game_code_injects_after_one_update() {
         use crate::runtime::KeyCode;
         static PRESSED: AtomicBool = AtomicBool::new(false);
@@ -8154,15 +8269,61 @@ mod tests {
     }
 
     #[test]
-    fn a_run_seed_sets_the_random_seed() {
-        let mut world = World::new();
-        world.insert_resource(crate::runtime::RandomSeed(0));
-        super::apply_seed(&mut world, None).unwrap();
-        assert_eq!(world.resource::<crate::runtime::RandomSeed>().0, 0);
-        super::apply_seed(&mut world, Some("42".into())).unwrap();
-        assert_eq!(world.resource::<crate::runtime::RandomSeed>().0, 42);
-        let error = super::apply_seed(&mut world, Some("x".into()));
+    fn a_run_seed_comes_from_the_flag_then_project_json() {
+        let folder = std::env::temp_dir()
+            .join(format!("rusting-seed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(super::run_seed(&folder, None), Ok(None));
+        std::fs::write(folder.join("project.json"), r#"{"seed": 7}"#).unwrap();
+        assert_eq!(super::run_seed(&folder, None), Ok(Some(7)));
+        let flag = super::run_seed(&folder, Some("42".into()));
+        assert_eq!(flag, Ok(Some(42)), "--seed wins over project.json");
+        let error = super::run_seed(&folder, Some("x".into()));
         assert!(error.unwrap_err().contains("RUSTING_SEED"));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_scenario_without_a_seed_takes_the_project_seed() {
+        let directory = std::env::temp_dir()
+            .join(format!("rusting-scenario-seed-{}", uuid::Uuid::new_v4()));
+        let cooked = directory.join("build/main.rscene.bin");
+        std::fs::create_dir_all(directory.join("build")).unwrap();
+        std::fs::write(directory.join("project.json"), r#"{"seed": 9}"#)
+            .unwrap();
+        let source = directory.join("main.rscene");
+        let mut editor = App::new();
+        editor.add_plugin(AssetPlugin).unwrap();
+        crate::runtime::save_scene(editor.world_mut(), &source, "main")
+            .unwrap();
+        crate::runtime::cook_scene(&source, &cooked).unwrap();
+        fn idle(_: &mut GameScene<'_>, _: &FrameTime) {}
+        let seed_of = |scenario: serde_json::Value| {
+            let file = directory.join("seed.json");
+            let report = directory.join("report.json");
+            std::fs::write(&file, scenario.to_string()).unwrap();
+            run_project_scenario(
+                &cooked,
+                SimpleGamePlugin {
+                    update: idle,
+                    tick: None,
+                    components: None,
+                },
+                file,
+                Some(report.clone()),
+            )
+            .unwrap();
+            let report: crate::scenario::ScenarioReport =
+                serde_json::from_slice(&std::fs::read(report).unwrap())
+                    .unwrap();
+            report.seed
+        };
+        let scenario = serde_json::json!({"name": "seed", "ticks": 1});
+        assert_eq!(seed_of(scenario.clone()), 9);
+        let mut own = scenario;
+        own["seed"] = serde_json::json!(0);
+        assert_eq!(seed_of(own), 0, "the scenario's own seed wins");
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
@@ -8264,6 +8425,14 @@ mod tests {
                 scene.edit_mesh(chunk, |mesh| mesh.indices.push(3));
             }));
         assert!(broken.is_err(), "an index past the vertices panics");
+        assert!(scene.remove_mesh(chunk));
+        let assets = scene.world.resource::<AssetServer>();
+        assert!(assets.meshes.get(chunk).is_none(), "the asset is gone");
+        assert!(!scene.remove_mesh(chunk), "a second removal is refused");
+        let cube = scene.world.resource::<AssetServer>().fallback_mesh;
+        assert!(!scene.remove_mesh(cube), "a built-in mesh is refused");
+        let assets = scene.world.resource::<AssetServer>();
+        assert!(assets.meshes.get(cube).is_some(), "the cube stays");
     }
 
     #[test]

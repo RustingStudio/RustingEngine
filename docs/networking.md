@@ -112,7 +112,8 @@ if let Some(seed) = session.seed() {
   address or room code.
 - A client cannot call `set_seed`; it returns an error.
 - A dedicated server takes its seed from `rusting run --server --seed N`,
-  or 0 without one, so clients no longer need `--seed` too.
+  else from `"seed"` in `project.json`, else 0, so clients no longer need
+  `--seed` too.
 
 ## Listen servers and dedicated servers
 

@@ -101,6 +101,15 @@ fn update(scene: &mut GameScene<'_>, _time: &FrameTime) {
   `~/Library/Application Support/<game>` on macOS and `%APPDATA%\<game>` on
   Windows. The `RUSTING_USER_DATA` variable overrides it, and so do
   platform services with their own save folder (below).
+- `rusting_engine::project::user_data_folder()` returns that folder, with
+  the same overrides. Use it for files `save_data` does not suit, such as
+  binary world chunks: write them with `std::fs` beside the text saves.
+  The folder may not exist yet (on a first launch, or before any
+  `save_data`), so call `std::fs::create_dir_all(user_data_folder())` before
+  writing. Under `rusting test` it is the scenario's own
+  `build/test-userdata/<scenario>/`, cleared before each run (see
+  [Testing menus](#testing-menus)), so these files stay out of the player's
+  real saves too.
 - Store values with `rusting_engine::serde_json`.
 - `scene.counters()` lists every counter's name and value, so a save can
   hold them all.

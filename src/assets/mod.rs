@@ -1106,9 +1106,10 @@ pub fn encode_mesh_file(mesh: &MeshAsset) -> bincode::Result<Vec<u8>> {
 }
 
 /// A triangle mesh built by game code or cooked from a model:
-/// `GameScene::create_mesh` registers one and `GameScene::spawn_mesh`
-/// draws it. Each vertex's `color` multiplies the material's base color, so
-/// one white material can draw a mesh whose faces have their own colors.
+/// `GameScene::create_mesh` registers one, `GameScene::spawn_mesh` draws
+/// it and `GameScene::remove_mesh` frees it. Each vertex's `color`
+/// multiplies the material's base color, so one white material can draw a
+/// mesh whose faces have their own colors.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeshAsset {
     pub vertices: Vec<MeshVertex>,
