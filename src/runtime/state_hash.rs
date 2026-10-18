@@ -476,39 +476,51 @@ pub fn compare_runs(
 /// only one list has. Entities pair by scene ID when both lists have that
 /// ID, so two scene revisions that add or remove entities still line up.
 /// Any other entity, such as one spawned at runtime with a fresh random
-/// scene ID, pairs by name and entity instead.
+/// scene ID, pairs by name and position: the k-th such entity named `coin`
+/// (or with no name) pairs with the k-th one in the other list, even when an
+/// added or removed entity shifts the entity bits.
 #[must_use]
 pub fn first_divergent_entity(
     first: &[EntityStateHash],
     second: &[EntityStateHash],
 ) -> Option<DivergentEntity> {
+    type Key = (Option<Uuid>, Option<String>, usize);
+    fn keyed<'a>(
+        list: &'a [EntityStateHash],
+        other_ids: &BTreeSet<Uuid>,
+    ) -> Vec<(Key, &'a EntityStateHash)> {
+        let mut seen = BTreeMap::<Option<String>, usize>::new();
+        list.iter()
+            .map(|entry| match entry.scene_id {
+                Some(id) if other_ids.contains(&id) => {
+                    ((Some(id), None, 0), entry)
+                }
+                _ => {
+                    let ordinal = seen.entry(entry.name.clone()).or_default();
+                    *ordinal += 1;
+                    ((None, entry.name.clone(), *ordinal), entry)
+                }
+            })
+            .collect()
+    }
     let ids = |list: &[EntityStateHash]| -> BTreeSet<Uuid> {
         list.iter().filter_map(|entry| entry.scene_id).collect()
     };
-    let (first_ids, second_ids) = (ids(first), ids(second));
-    let key = |entry: &EntityStateHash, other_ids: &BTreeSet<Uuid>| match entry
-        .scene_id
-    {
-        Some(id) if other_ids.contains(&id) => (Some(id), None, 0),
-        _ => (None, entry.name.clone(), entry.entity),
+    let firsts = keyed(first, &ids(second));
+    let seconds = keyed(second, &ids(first));
+    let hashes = |list: &[(Key, &EntityStateHash)]| -> BTreeMap<Key, u64> {
+        list.iter()
+            .map(|(key, entry)| (key.clone(), entry.hash))
+            .collect()
     };
-    let seconds: BTreeMap<_, u64> = second
+    let (first_hashes, second_hashes) = (hashes(&firsts), hashes(&seconds));
+    let (_, entry) = firsts
         .iter()
-        .map(|entry| (key(entry, &first_ids), entry.hash))
-        .collect();
-    let firsts: BTreeMap<_, u64> = first
-        .iter()
-        .map(|entry| (key(entry, &second_ids), entry.hash))
-        .collect();
-    let entry = first
-        .iter()
-        .find(|entry| {
-            seconds.get(&key(entry, &second_ids)) != Some(&entry.hash)
-        })
+        .find(|(key, entry)| second_hashes.get(key) != Some(&entry.hash))
         .or_else(|| {
-            second
+            seconds
                 .iter()
-                .find(|entry| !firsts.contains_key(&key(entry, &first_ids)))
+                .find(|(key, _)| !first_hashes.contains_key(key))
         })?;
     Some(DivergentEntity {
         entity: entry.entity,

@@ -6382,8 +6382,8 @@ pub fn check_game_determinism(root: &Path, ticks: u32) -> CliResult {
             Some(out_dir),
         );
     }
-    let run = |config: &DeterminismConfig, ticks: u32| {
-        headless_state_hashes(&project, config, ticks, &out_dir)
+    let run = |config: &DeterminismConfig, ticks: u32, suffix: &str| {
+        headless_state_hashes(&project, config, ticks, &out_dir, suffix)
     };
     let mut reports = Vec::new();
     for (index, config) in configs.iter().enumerate() {
@@ -6396,12 +6396,12 @@ pub fn check_game_determinism(root: &Path, ticks: u32) -> CliResult {
                 return result;
             }
         }
-        match run(config, ticks) {
+        match run(config, ticks, "") {
             Ok(report) => reports.push(report),
             Err(result) => return result,
         }
     }
-    let mut data = json!({
+    let data = json!({
         "root": root,
         "ticks": ticks,
         "configurations": configs
@@ -6420,59 +6420,99 @@ pub fn check_game_determinism(root: &Path, ticks: u32) -> CliResult {
         ) else {
             continue;
         };
-        // Repeat both runs up to the divergent tick for entity hashes there.
+        // Repeat both runs up to the divergent tick for entity hashes there,
+        // into their own files so the first runs' reports stay.
         let tick_count = u32::try_from(tick).unwrap_or(ticks);
-        let entity =
-            match (run(&configs[0], tick_count), run(config, tick_count)) {
-                (Ok(first), Ok(second)) => {
-                    crate::runtime::first_divergent_entity(
-                        &first.entities,
-                        &second.entities,
-                    )
-                }
-                (Err(result), _) | (_, Err(result)) => return result,
-            };
-        let run_to_run = config.release == configs[0].release
-            && config.one_cpu == configs[0].one_cpu;
-        data["divergence"] = json!({
-            "configurations": [configs[0].name, config.name],
-            "kind": if run_to_run { "run_to_run" } else { "configuration" },
-            "tick": tick,
-            "entity": entity,
-        });
-        let first_in = match entity {
-            Some(entity) => entity
-                .name
-                .map(|name| format!(", first in `{name}`"))
-                .unwrap_or_default(),
-            None => format!(
-                "; the rerun to tick {tick} found no entity whose state \
-                 differs (only resources differ, or a nondeterministic \
-                 game did not diverge the same way again)"
-            ),
+        let (first, second) = match (
+            run(&configs[0], tick_count, "-rerun"),
+            run(config, tick_count, "-rerun"),
+        ) {
+            (Ok(first), Ok(second)) => (first, second),
+            (Err(result), _) | (_, Err(result)) => return result,
         };
-        let message = if run_to_run {
-            format!(
-                "two runs of the same {} build diverge at tick \
-                 {tick}{first_in}. The game reads something that changes \
-                 between runs into its world state: results from its own \
-                 worker threads applied whenever they arrive, wall-clock \
-                 time, network timing, or unseeded randomness. A compiler \
-                 difference is not the cause",
-                configs[0].name
-            )
-        } else {
-            format!(
-                "{} and {} diverge at tick {tick}{first_in}",
-                configs[0].name, config.name
-            )
+        // A rerun whose ticks differ from its first run's means the game is
+        // nondeterministic from run to run, even if the two debug runs agreed.
+        let differs = |rerun: &[(u64, u64)], original: &[(u64, u64)]| {
+            original.get(..rerun.len()) != Some(rerun)
         };
-        let mut result =
-            CliResult::failure("DETERMINISM_DIVERGED", message, None);
-        result.data = data;
-        return result;
+        let rerun_differs = differs(&first.ticks, &reports[0].ticks)
+            || differs(&second.ticks, &report.ticks);
+        let entity = crate::runtime::first_divergent_entity(
+            &first.entities,
+            &second.entities,
+        );
+        return determinism_divergence(
+            &configs[0],
+            config,
+            tick,
+            rerun_differs,
+            entity,
+            data,
+        );
     }
     CliResult::success(data)
+}
+
+/// The `DETERMINISM_DIVERGED` result for `first` and `other` diverging at
+/// `tick`. It is run-to-run nondeterminism when both are the same
+/// configuration or `rerun_differs` (a rerun of either up to `tick` gave
+/// other tick hashes than its first run), and a configuration difference
+/// otherwise.
+fn determinism_divergence(
+    first: &DeterminismConfig,
+    other: &DeterminismConfig,
+    tick: u64,
+    rerun_differs: bool,
+    entity: Option<crate::runtime::DivergentEntity>,
+    mut data: Value,
+) -> CliResult {
+    let same_config =
+        first.release == other.release && first.one_cpu == other.one_cpu;
+    let run_to_run = same_config || rerun_differs;
+    let first_in = match &entity {
+        Some(entity) => entity.name.as_ref().map_or_else(
+            || format!(", first in unnamed entity {}", entity.entity),
+            |name| format!(", first in `{name}`"),
+        ),
+        None => format!(
+            "; the rerun to tick {tick} found no entity whose state differs \
+             (only resources differ, or a nondeterministic game did not \
+             diverge the same way again)"
+        ),
+    };
+    data["divergence"] = json!({
+        "configurations": [first.name, other.name],
+        "kind": if run_to_run { "run_to_run" } else { "configuration" },
+        "tick": tick,
+        "entity": entity,
+    });
+    let cause = "The game reads something that changes between runs into \
+                 its world state: results from its own worker threads \
+                 applied whenever they arrive, wall-clock time, network \
+                 timing, or unseeded randomness. A compiler difference is \
+                 not the cause";
+    let message = if same_config {
+        format!(
+            "two runs of the same {} build diverge at tick \
+             {tick}{first_in}. {cause}",
+            first.name
+        )
+    } else if rerun_differs {
+        format!(
+            "{} and {} diverge at tick {tick}{first_in}, but rerunning \
+             them to that tick gave other hashes than their first runs, so \
+             the game is nondeterministic from run to run. {cause}",
+            first.name, other.name
+        )
+    } else {
+        format!(
+            "{} and {} diverge at tick {tick}{first_in}",
+            first.name, other.name
+        )
+    };
+    let mut result = CliResult::failure("DETERMINISM_DIVERGED", message, None);
+    result.data = data;
+    result
 }
 
 /// Runs a built game headless for `ticks` ticks and reads the state hash
@@ -6482,6 +6522,7 @@ fn headless_state_hashes(
     config: &DeterminismConfig,
     ticks: u32,
     out_dir: &Path,
+    suffix: &str,
 ) -> Result<crate::runtime::StateHashReport, CliResult> {
     let executable = crate::project::built_executable(
         &project.root,
@@ -6494,7 +6535,7 @@ fn headless_state_hashes(
     // Absolute, since the game runs in the project root: a relative root
     // would be joined twice.
     let report_path = std::path::absolute(
-        out_dir.join(format!("{}-{ticks}.json", config.name)),
+        out_dir.join(format!("{}{suffix}-{ticks}.json", config.name)),
     )
     .map_err(|error| {
         CliResult::failure("IO_ERROR", error.to_string(), Some(out_dir.into()))
@@ -6574,7 +6615,7 @@ pub fn bisect_game_projects(
     }
     let run = |index: usize, ticks: u32| {
         let (project, out_dir) = &projects[index];
-        headless_state_hashes(project, &config, ticks, out_dir)
+        headless_state_hashes(project, &config, ticks, out_dir, "")
     };
     let (a, b) = match (run(0, ticks), run(1, ticks)) {
         (Ok(a), Ok(b)) => (a, b),
@@ -7314,6 +7355,80 @@ mod shape_tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn determinism_divergence_tells_run_to_run_from_configuration() {
+        let config = |name, release| DeterminismConfig {
+            name,
+            release,
+            one_cpu: false,
+        };
+        let (debug, repeat) =
+            (config("debug", false), config("debug-repeat", false));
+        let release = config("release", true);
+        let named = |name: Option<&str>| {
+            Some(crate::runtime::DivergentEntity {
+                entity: 7,
+                name: name.map(Into::into),
+                scene_id: None,
+            })
+        };
+        let check = |other, rerun_differs, entity, kind: &str, text: &str| {
+            let result = determinism_divergence(
+                &debug,
+                other,
+                3,
+                rerun_differs,
+                entity,
+                json!({}),
+            );
+            assert_eq!(result.data["divergence"]["kind"], kind);
+            let message = &result.diagnostics[0].message;
+            assert!(message.contains(text), "{message}");
+        };
+        check(
+            &repeat,
+            false,
+            named(Some("x")),
+            "run_to_run",
+            "two runs of the same debug build",
+        );
+        check(
+            &repeat,
+            false,
+            named(Some("x")),
+            "run_to_run",
+            ", first in `x`",
+        );
+        check(
+            &release,
+            false,
+            named(Some("x")),
+            "configuration",
+            "debug and release diverge",
+        );
+        check(
+            &release,
+            true,
+            named(None),
+            "run_to_run",
+            "nondeterministic from run to run",
+        );
+        check(
+            &release,
+            false,
+            named(None),
+            "configuration",
+            "unnamed entity 7",
+        );
+        check(
+            &release,
+            false,
+            None,
+            "configuration",
+            "found no entity whose state differs",
+        );
+    }
 
     #[test]
     fn new_names_the_engine_it_builds_against() {

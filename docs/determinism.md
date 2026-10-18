@@ -183,21 +183,24 @@ not always the one where the change started.
 `rusting determinism <project> --ticks N` compares separate processes. It
 builds the game in debug and release, runs the debug build twice and the
 release build once headless, and runs the release build again under
-`taskset --cpu-list 0`, so bevy's task pool and rayon start one thread. It
-compares every tick against the first debug run, the second debug run
-first. At the first mismatch it runs both configurations again up to that
-tick and compares their entity hashes, then fails with
-`DETERMINISM_DIVERGED`, the tick, and the entity, or says that the rerun
-found no differing entity. When the two debug runs already differ,
-`data.divergence.kind` is `run_to_run`: the game reads something that
-changes between runs into its world state, such as results from its own
-worker threads applied whenever they arrive, wall-clock time, network
-timing or unseeded randomness, so a compiler difference is not the cause.
-A debug-versus-release difference is `configuration`. Entities pair by
-scene ID only when both runs have that ID; an object the game spawns at
-runtime gets a fresh random scene ID every run, so it pairs by name and
-entity instead. On the starter template the three configurations
-give the same 120 hashes; a debug-only `1e-4` nudge to the player's
+`taskset --cpu-list 0`, so bevy's task pool and rayon start one thread.
+The second debug run reuses the build but adds one debug run of N ticks to
+the command's time. It compares every tick against the first debug run,
+the second debug run first. At the first mismatch it runs both
+configurations again up to that tick (into `<configuration>-rerun-<tick>.json`)
+and compares their entity hashes, then fails with `DETERMINISM_DIVERGED`,
+the tick, and the entity, or says that the rerun found no differing
+entity. When the two debug runs already differ, or a rerun gives other
+tick hashes than its first run, `data.divergence.kind` is `run_to_run`:
+the game reads something that changes between runs into its world state,
+such as results from its own worker threads applied whenever they arrive,
+wall-clock time, network timing or unseeded randomness, so a compiler
+difference is not the cause. A debug-versus-release difference that
+repeats is `configuration`. Entities pair by scene ID only when both runs
+have that ID; an object the game spawns at runtime gets a fresh random
+scene ID every run, so it pairs by name and position instead: the k-th
+such `coin` with the k-th `coin`. On the starter template every
+configuration gives the same 120 hashes; a debug-only `1e-4` nudge to the player's
 position on tick 30 is reported as tick 31, `Player`. GPU vendors and
 drivers are not covered: GPU bodies do not simulate headless, and this
 machine has one GPU.

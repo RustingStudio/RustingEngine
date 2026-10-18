@@ -4665,7 +4665,7 @@ fn divergent_entities_pair_by_scene_id_across_scene_revisions() {
 }
 
 #[test]
-fn divergent_entities_pair_runtime_spawns_by_name_and_entity() {
+fn divergent_entities_pair_runtime_spawns_by_name_and_position() {
     let entry =
         |entity, name: Option<&str>, scene_id: u128, hash| EntityStateHash {
             entity,
@@ -4698,6 +4698,19 @@ fn divergent_entities_pair_runtime_spawns_by_name_and_entity() {
     let extra = [&second[..], &[entry(8, Some("spark"), 203, 80)]].concat();
     let found = first_divergent_entity(&first, &extra).unwrap();
     assert_eq!(found.name.as_deref(), Some("spark"));
+    // A scene revision adds `Lamp` in front of the runtime spawn, shifting
+    // its entity bits: `coin` still pairs, and `Lamp` is the one named.
+    let old = [
+        entry(1, Some("ground"), 1, 10),
+        entry(2, Some("coin"), 100, 20),
+    ];
+    let new = [
+        entry(1, Some("ground"), 1, 10),
+        entry(2, Some("Lamp"), 3, 30),
+        entry(3, Some("coin"), 200, 20),
+    ];
+    let found = first_divergent_entity(&old, &new).unwrap();
+    assert_eq!(found.name.as_deref(), Some("Lamp"));
 }
 
 #[test]

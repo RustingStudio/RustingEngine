@@ -188,7 +188,7 @@ pub const CODES: &[CodeInfo] = &[
     ),
     code(
         "DETERMINISM_DIVERGED",
-        "Two runs with the same inputs produced different state hashes; the message names the first tick that differs and, when it can, the first entity there. `rusting determinism` runs the debug build twice first: when those two runs differ (data.divergence.kind \"run_to_run\"), the game reads something that changes between runs, and a compiler difference is not the cause.",
+        "Two runs with the same inputs produced different state hashes; the message names the first tick that differs and, when it can, the first entity there. `rusting determinism --ticks N` (the default mode, not --scenario or --gpu) runs the debug build twice first: when those two runs differ, or a rerun to the divergent tick differs from its first run (data.divergence.kind \"run_to_run\"), the game reads something that changes between runs, and a compiler difference is not the cause.",
         "Remove wall-clock time, unseeded randomness, network timing, and order-dependent loops from game code, and apply results from your own worker threads on a fixed tick instead of whenever they arrive; use `GameScene::random`.",
         "rusting determinism --ticks 600 --json",
     ),
