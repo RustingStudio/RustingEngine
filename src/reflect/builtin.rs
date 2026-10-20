@@ -1806,6 +1806,14 @@ crate::reflect! {
         hard_shadows: bool {
             doc: "One shadow-map tap per pixel: crisp shadow edges instead of 3x3 filtered ones.",
         },
+        shadow_distance: f32 {
+            unit: "m", min: 0.0,
+            doc: "Metres of view the sun's shadow covers, overriding the reach of `shadows`; 0 keeps that reach. The shadow fades out over the last fifth.",
+        },
+        shadow_cascades: u32 {
+            min: 0.0, max: 4.0,
+            doc: "Sun shadow cascades, overriding the count of `shadows`; 0 keeps that count.",
+        },
         reflections: bool,
         max_texture_size: u32 {
             unit: "px",
@@ -1902,6 +1910,9 @@ crate::reflect! {
         },
         water: WaterShading {
             doc: "Water look set by rusting.water: depth color, shore foam and ripples; all zero is a plain surface.",
+        },
+        program: String {
+            doc: "Shader pack program that draws it: terrain, water, translucent, entities or hand; empty picks entities, or translucent when blended.",
         },
         base_color_texture: Option<crate::assets::Handle<crate::assets::TextureAsset>>,
         normal_texture: Option<crate::assets::Handle<crate::assets::TextureAsset>>,

@@ -363,6 +363,11 @@ pub struct ProjectManifest {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub export_presets: std::collections::BTreeMap<String, ExportPreset>,
+    /// Shader pack the game starts with and falls back to when another
+    /// pack fails: a folder name under `assets/shaderpacks/`. Empty draws
+    /// the built-in look. See `rusting docs show guide/shader-packs`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shader_pack: String,
 }
 
 /// One named way to export a game, kept in `project.json` under
@@ -1162,6 +1167,7 @@ fn write_project_template(
         window_title: None,
         icon: None,
         export_presets: std::collections::BTreeMap::new(),
+        shader_pack: String::new(),
     };
     std::fs::write(
         root.join("project.json"),

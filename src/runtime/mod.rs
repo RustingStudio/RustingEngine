@@ -43,6 +43,8 @@ mod rope;
 mod scene_file;
 mod scene_instance;
 mod scene_tree;
+#[cfg(feature = "window")]
+pub(crate) mod shader_packs;
 mod signals;
 pub mod sim_math;
 mod skinning;
@@ -384,6 +386,13 @@ impl Default for App {
             ScheduleStage::PostUpdate,
             game_feel::draw_hud.after(propagate_transforms),
         );
+        // Inserted up front so snapshots see the same resource entities.
+        #[cfg(feature = "window")]
+        app.insert_resource(
+            crate::rendering::shader_pack::ShaderPackState::default(),
+        );
+        #[cfg(feature = "ui")]
+        app.add_system(ScheduleStage::PostUpdate, shader_packs::draw_banner);
         // After propagation, so the camera follows where targets are now.
         app.add_system(
             ScheduleStage::PostUpdate,

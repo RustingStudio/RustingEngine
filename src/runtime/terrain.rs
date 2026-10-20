@@ -562,6 +562,7 @@ fn chunk_mesh(
         let x = origin[0] + column as f32 * spacing;
         let z = origin[1] + row as f32 * spacing;
         MeshVertex {
+            data: 0,
             position: [x, height(row, column) - drop, z],
             normal: Vector3::new(-dx, 2.0 * spacing, -dz).normalize().into(),
             uv: [x / tiling, z / tiling],

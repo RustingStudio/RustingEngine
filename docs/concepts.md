@@ -465,6 +465,13 @@ With thousands of bodies, a few per-body costs decide the frame rate:
   object moves still copies every object's instance data to the GPU. A
   world kept as one `spawn_mesh` object per chunk costs well under a
   microsecond of CPU per object a frame.
+- Overdraw. Opaque batches of one material group draw front to back by
+  the distance from the camera to their nearest object, so the depth test
+  skips most hidden pixels. The buckets grow with distance (two per
+  doubling), and inside a bucket meshes keep the order they were made in,
+  which keeps most of a page's draws in one call. The order is sorted again
+  when objects are added or removed, or when the camera has moved 8 m;
+  turning needs no new sort. Blended objects still draw last, back to front.
 - `scene.state_hash(class)` reads every object in the class: about 5 ms
   for 40,000 bodies. Call it on checkpoint ticks (every 30 ticks, or where
   a scenario checks it), not in every `update`.

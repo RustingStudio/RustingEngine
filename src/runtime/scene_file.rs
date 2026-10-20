@@ -3451,6 +3451,7 @@ fn runtime_material(
     }
     Ok(MaterialAsset {
         name: material.name.clone(),
+        program: String::new(),
         model: match material.model {
             SceneMaterialModel::Pbr => MaterialModel::Pbr,
             SceneMaterialModel::Unlit => MaterialModel::Unlit,

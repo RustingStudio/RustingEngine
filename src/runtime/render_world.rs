@@ -191,6 +191,14 @@ pub struct RenderWorld {
     /// Source of the first [`FogShader`](super::FogShader) in entity
     /// order; empty when there is none.
     pub fog_shader: String,
+    /// The active shader pack, if any; a new revision rebuilds pipelines.
+    pub shader_pack: Option<crate::rendering::shader_pack::ActiveShaderPack>,
+    /// World data the game set for shader packs this frame.
+    pub shader_world: Option<crate::rendering::shader_pack::ShaderWorld>,
+    /// Composite pass names the game turned off.
+    pub composite_off: std::collections::BTreeSet<String>,
+    /// Text of the red banner shown while a shader pack has failed.
+    pub shader_pack_banner: Option<String>,
     /// Meshes that show a camera's image, in entity order.
     pub screens: Vec<ExtractedScreen>,
     pub ambient_occlusion: Option<super::AmbientOcclusion>,
@@ -267,6 +275,10 @@ pub struct RenderWorld {
     pub shadows: super::ShadowQuality,
     /// From `RenderSettings::hard_shadows`.
     pub hard_shadows: bool,
+    /// From `RenderSettings::shadow_distance` and `shadow_cascades`: the
+    /// sun shadow's reach and cascade count, 0 for the setting's own.
+    pub shadow_distance: f32,
+    pub shadow_cascades: u32,
     /// Set from `RenderSettings::reflections` being off; the default keeps
     /// reflections on.
     pub reflections_disabled: bool,
@@ -382,6 +394,31 @@ impl Plugin for RenderExtractPlugin {
 }
 
 pub fn extract_render_world(world: &mut World) {
+    #[cfg(feature = "window")]
+    {
+        super::shader_packs::sync(world);
+        let state =
+            world.resource::<crate::rendering::shader_pack::ShaderPackState>();
+        let (pack, shader_world, banner) = (
+            state.active.clone(),
+            state.world,
+            state.failed_banner.clone(),
+        );
+        let composite_off = (world.resource::<RenderWorld>().composite_off
+            != state.composite_off)
+            .then(|| state.composite_off.clone());
+        let mut render = world.resource_mut::<RenderWorld>();
+        if let Some(off) = composite_off {
+            render.composite_off = off;
+        }
+        if render.shader_pack.as_ref().map(|a| a.revision)
+            != pack.as_ref().map(|a| a.revision)
+        {
+            render.shader_pack = pack;
+        }
+        render.shader_world = shader_world;
+        render.shader_pack_banner = banner;
+    }
     super::update_skins(world);
     let skin_jobs = super::skin_jobs(world);
     world.resource_mut::<RenderWorld>().skin_jobs = skin_jobs;
@@ -768,6 +805,7 @@ pub fn extract_render_world(world: &mut World) {
         antialiasing,
         shadows,
         hard_shadows,
+        shadow_reach,
         reflections,
         max_texture_size,
     ) = (
@@ -777,6 +815,10 @@ pub fn extract_render_world(world: &mut World) {
         render_settings.antialiasing,
         render_settings.shadows,
         render_settings.hard_shadows,
+        (
+            render_settings.shadow_distance,
+            render_settings.shadow_cascades,
+        ),
         render_settings.reflections,
         render_settings.max_texture_size,
     );
@@ -972,6 +1014,7 @@ pub fn extract_render_world(world: &mut World) {
     render_world.antialiasing = antialiasing;
     render_world.shadows = shadows;
     render_world.hard_shadows = hard_shadows;
+    (render_world.shadow_distance, render_world.shadow_cascades) = shadow_reach;
     render_world.reflections_disabled = !reflections;
     render_world.max_texture_size = max_texture_size;
 }

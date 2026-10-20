@@ -1785,6 +1785,8 @@ pub fn json_schemas() -> Value {
                     "description": "Window title when the game opens from the project folder."},
                 "icon": {"type": "string",
                     "description": "Window icon image (PNG), relative to the project folder; keep it under assets/ so exports carry it."},
+                "shader_pack": {"type": "string",
+                    "description": "Shader pack the game starts with and falls back to: a folder under assets/shaderpacks/. Empty or unset draws the built-in look. See guide/shader-packs."},
                 "export_presets": {"type": "object",
                     "description": "Named export settings for `rusting export --preset <name>`.",
                     "additionalProperties": {"type": "object",
@@ -2106,6 +2108,7 @@ mod tests {
             window_title: None,
             icon: None,
             export_presets: Default::default(),
+            shader_pack: String::new(),
         };
         let mut keys = written_keys(&project);
         keys.extend(
@@ -2119,6 +2122,7 @@ mod tests {
                 "window_title",
                 "icon",
                 "export_presets",
+                "shader_pack",
             ]
             .map(String::from),
         );

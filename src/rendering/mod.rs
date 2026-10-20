@@ -22,6 +22,8 @@ macro_rules! assert_shader_layout {
 
 pub mod benchmark;
 pub mod capture;
+mod cloud_layer;
+pub(crate) mod composite;
 pub mod compute_profile;
 /// Compatibility path for physics profiles; the legacy pipeline registry is gone.
 pub mod compute_registry {
@@ -30,6 +32,7 @@ pub mod compute_registry {
     };
 }
 pub mod debug_overlay;
+mod draw_order;
 #[cfg(feature = "ui")]
 pub mod egui_painter;
 pub mod frame_pacer;
@@ -45,7 +48,9 @@ pub mod readback;
 pub mod render_scale;
 pub mod scene_renderer;
 pub mod shader_graph;
+pub mod shader_pack;
 mod sky;
+mod sky_lut;
 pub mod swapchain;
 
 use std::sync::Arc;

@@ -62,6 +62,7 @@ pub fn text_mesh(text: &str, size: f32) -> MeshAsset {
             let x = left + (column as i16 * ADVANCE) as f32;
             for [l, b, r, t] in crate::fontgen::glyph_pixels(c) {
                 let corner = |px: i16, py: i16| MeshVertex {
+                    data: 0,
                     position: [
                         (x + f32::from(px)) * pixel,
                         (baseline + f32::from(py)) * pixel,

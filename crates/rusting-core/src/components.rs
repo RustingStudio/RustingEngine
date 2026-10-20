@@ -457,6 +457,14 @@ pub struct RenderSettings {
     /// One shadow-map tap per pixel instead of 3x3 filtering: crisp,
     /// stair-stepped shadow edges for a low-poly look.
     pub hard_shadows: bool,
+    /// Metres of view the sun's shadow covers, overriding the reach of
+    /// `shadows`; 0 keeps that reach. The shadow fades out over the last
+    /// fifth of it. Farther spreads the same map over more ground.
+    pub shadow_distance: f32,
+    /// Sun shadow cascades, 1 to 4, overriding the count of `shadows`; 0
+    /// keeps that count. More cascades keep near shadows sharp when
+    /// `shadow_distance` is long, at the cost of drawing the casters again.
+    pub shadow_cascades: u32,
     /// Screen-space reflections and refraction of the opaque scene. Off
     /// skips the scene copy, mip chain and depth pyramid.
     pub reflections: bool,
@@ -481,6 +489,8 @@ impl Default for RenderSettings {
             antialiasing: Antialiasing::Auto,
             shadows: ShadowQuality::Auto,
             hard_shadows: false,
+            shadow_distance: 0.0,
+            shadow_cascades: 0,
             reflections: true,
             max_texture_size: 0,
         }

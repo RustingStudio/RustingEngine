@@ -682,29 +682,51 @@ fn decode_cooked<T: serde::de::DeserializeOwned>(
 
 fn decode_mesh_file(path: &Path) -> Result<MeshAsset, AssetError> {
     let bytes = read_asset_file(path)?;
-    let mesh = match bytes.strip_prefix(MESH_FILE_MAGIC) {
-        Some(body) => deserialize_bounded(body),
-        None => deserialize_bounded(&bytes).map(|legacy: LegacyMeshAsset| {
-            MeshAsset {
-                vertices: legacy
-                    .vertices
-                    .into_iter()
-                    .map(|vertex| MeshVertex {
-                        position: vertex.position,
-                        normal: vertex.normal,
-                        uv: vertex.uv,
-                        tangent: vertex.tangent,
-                        ..MeshVertex::default()
-                    })
-                    .collect(),
-                indices: legacy.indices,
+    let mesh =
+        if let Some(body) = bytes.strip_prefix(MESH_FILE_MAGIC_DATA) {
+            deserialize_bounded(body)
+        } else {
+            match bytes.strip_prefix(MESH_FILE_MAGIC) {
+                Some(body) => deserialize_bounded(body).map(
+                    |(vertices, indices): (Vec<ColorMeshVertex>, Vec<u32>)| {
+                        MeshAsset {
+                            vertices: vertices
+                                .into_iter()
+                                .map(|vertex| MeshVertex {
+                                    position: vertex.position,
+                                    normal: vertex.normal,
+                                    uv: vertex.uv,
+                                    tangent: vertex.tangent,
+                                    color: vertex.color,
+                                    data: 0,
+                                })
+                                .collect(),
+                            indices,
+                        }
+                    },
+                ),
+                None => deserialize_bounded(&bytes).map(
+                    |legacy: LegacyMeshAsset| MeshAsset {
+                        vertices: legacy
+                            .vertices
+                            .into_iter()
+                            .map(|vertex| MeshVertex {
+                                position: vertex.position,
+                                normal: vertex.normal,
+                                uv: vertex.uv,
+                                tangent: vertex.tangent,
+                                ..MeshVertex::default()
+                            })
+                            .collect(),
+                        indices: legacy.indices,
+                    },
+                ),
             }
-        }),
-    }
-    .map_err(|error| AssetError::Load {
-        path: path.to_owned(),
-        message: error.to_string(),
-    })?;
+        }
+        .map_err(|error| AssetError::Load {
+            path: path.to_owned(),
+            message: error.to_string(),
+        })?;
     check_mesh_indices(path, &mesh.indices, mesh.vertices.len())?;
     Ok(mesh)
 }
@@ -1065,6 +1087,12 @@ pub struct MeshVertex {
     /// Linear RGBA multiplied into the material's base color; white
     /// leaves the material as it is.
     pub color: [f32; 4],
+    /// Free data for shader packs: a block id in bits 0-15 and
+    /// [`vertex_data`] flags above, which a pack's vertex and surface hooks
+    /// read as `block_id` and `flags`. 0 by default; the built-in look
+    /// ignores it.
+    #[serde(default)]
+    pub data: u32,
 }
 
 impl Default for MeshVertex {
@@ -1075,8 +1103,60 @@ impl Default for MeshVertex {
             uv: [0.0; 2],
             tangent: [0.0; 4],
             color: [1.0; 4],
+            data: 0,
         }
     }
+}
+
+/// Bits of [`MeshVertex::data`]: a block id in bits 0-15 and material
+/// flags in bits 16-22 (bits 23-31 are reserved and stay 0). Shader pack
+/// hooks see the same constants as `RUSTING_ID_MASK` and
+/// `RUSTING_FLAG_FOLIAGE` and so on.
+pub mod vertex_data {
+    /// The block id bits.
+    pub const ID_MASK: u32 = 0xFFFF;
+    /// Plants that wave: grass, flowers, crops.
+    pub const FOLIAGE: u32 = 1 << 16;
+    /// Leaves of trees.
+    pub const LEAVES: u32 = 1 << 17;
+    /// A water surface.
+    pub const WATER: u32 = 1 << 18;
+    /// A lava surface.
+    pub const LAVA: u32 = 1 << 19;
+    /// Gives off light of its own.
+    pub const EMISSIVE: u32 = 1 << 20;
+    /// See-through glass.
+    pub const GLASS: u32 = 1 << 21;
+    /// Bare metal.
+    pub const METAL: u32 = 1 << 22;
+
+    /// `id` in the low 16 bits and `flags` (flag bits above them) on top.
+    #[must_use]
+    pub const fn pack(id: u16, flags: u32) -> u32 {
+        id as u32 | (flags & !ID_MASK)
+    }
+
+    /// The block id of `data`.
+    #[must_use]
+    pub const fn id(data: u32) -> u16 {
+        (data & ID_MASK) as u16
+    }
+
+    /// The flag bits of `data`, still in place (compare with [`FOLIAGE`]).
+    #[must_use]
+    pub const fn flags(data: u32) -> u32 {
+        data & !ID_MASK
+    }
+}
+
+/// A vertex as `.rmesh` files stored it before [`MeshVertex::data`].
+#[derive(Serialize, Deserialize)]
+struct ColorMeshVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+    tangent: [f32; 4],
+    color: [f32; 4],
 }
 
 /// A vertex as `.rmesh` files stored it before vertex colors.
@@ -1097,11 +1177,31 @@ struct LegacyMeshAsset {
 /// Starts every `.rmesh` written since vertex colors. Read as a legacy
 /// file's vertex count it is trillions, so the two layouts never mix up.
 const MESH_FILE_MAGIC: &[u8; 8] = b"RMESH\0\0\x02";
+/// Starts `.rmesh` files whose vertices carry [`MeshVertex::data`].
+const MESH_FILE_MAGIC_DATA: &[u8; 8] = b"RMESH\0\0\x03";
 
-/// Encodes a mesh as a `.rmesh` file.
+/// Encodes a mesh as a `.rmesh` file. A mesh whose vertices all have
+/// `data` 0 is written as before `data` existed, so cooked files stay the
+/// same.
 pub fn encode_mesh_file(mesh: &MeshAsset) -> bincode::Result<Vec<u8>> {
+    if mesh.vertices.iter().any(|vertex| vertex.data != 0) {
+        let mut bytes = MESH_FILE_MAGIC_DATA.to_vec();
+        bytes.extend(bincode::serialize(mesh)?);
+        return Ok(bytes);
+    }
     let mut bytes = MESH_FILE_MAGIC.to_vec();
-    bytes.extend(bincode::serialize(mesh)?);
+    let vertices = mesh
+        .vertices
+        .iter()
+        .map(|vertex| ColorMeshVertex {
+            position: vertex.position,
+            normal: vertex.normal,
+            uv: vertex.uv,
+            tangent: vertex.tangent,
+            color: vertex.color,
+        })
+        .collect::<Vec<_>>();
+    bytes.extend(bincode::serialize(&(vertices, &mesh.indices))?);
     Ok(bytes)
 }
 
@@ -1417,6 +1517,13 @@ pub struct MaterialAsset {
     /// Water look that reads the ground under the surface; set by
     /// `rusting.water`. The default draws a plain surface.
     pub water: WaterShading,
+    /// Which program of the active shader pack draws this material:
+    /// `"terrain"`, `"water"`, `"translucent"`, `"entities"` or `"hand"`.
+    /// Empty means `"entities"` for opaque and masked materials and
+    /// `"translucent"` for blended ones. A non-empty [`Self::shader`] wins
+    /// over the pack's surface hook. See `rusting docs show
+    /// guide/shader-packs`.
+    pub program: String,
     pub base_color_texture: Option<Handle<TextureAsset>>,
     pub normal_texture: Option<Handle<TextureAsset>>,
     pub metallic_roughness_texture: Option<Handle<TextureAsset>>,
@@ -1447,6 +1554,7 @@ impl Default for MaterialAsset {
             shader: String::new(),
             sway: MaterialSway::default(),
             water: WaterShading::default(),
+            program: String::new(),
             base_color_texture: None,
             normal_texture: None,
             metallic_roughness_texture: None,
@@ -1974,6 +2082,7 @@ impl AssetServer {
                     .into_iter()
                     .enumerate()
                     .map(|(index, position)| MeshVertex {
+                        data: 0,
                         position,
                         normal: normals[index],
                         uv: uvs[index],
@@ -2805,6 +2914,7 @@ pub fn procedural_sphere_mesh(subdivisions: u32) -> MeshAsset {
             let x = ring * theta.cos();
             let z = ring * theta.sin();
             vertices.push(MeshVertex {
+                data: 0,
                 position: [x, y, z],
                 normal: [x * 2.0, y * 2.0, z * 2.0],
                 uv: [horizontal, vertical],
@@ -2902,6 +3012,7 @@ fn mesh_from_triangles(triangles: &[[[f32; 3]; 3]]) -> MeshAsset {
                 .zip([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]])
         {
             vertices.push(MeshVertex {
+                data: 0,
                 position,
                 normal,
                 uv,
@@ -3116,6 +3227,7 @@ fn lathe_mesh(profile: &[([f32; 2], [f32; 2])], segments: u32) -> MeshAsset {
         let (sin, cos) = angle.sin_cos();
         for ([radius, y], [radial, normal_y]) in profile.iter().copied() {
             vertices.push(MeshVertex {
+                data: 0,
                 position: [radius * cos, y, radius * sin],
                 normal: normalize3([radial * cos, normal_y, radial * sin]),
                 uv: if radial == 0.0 {
@@ -3225,6 +3337,7 @@ fn rounded_cube_mesh(radius: f32, bevel_steps: u32) -> MeshAsset {
                 let core = point.map(|value| value.clamp(-inner, inner));
                 let direction = normalize3(subtract(point, core));
                 vertices.push(MeshVertex {
+                    data: 0,
                     position: std::array::from_fn(|k| {
                         core[k] + direction[k] * radius
                     }),
@@ -3267,6 +3380,7 @@ fn torus_mesh(major_segments: u32, minor_segments: u32) -> MeshAsset {
             let normal = [u.cos() * v.cos(), v.sin(), u.sin() * v.cos()];
             let ring = 0.36 + 0.14 * v.cos();
             vertices.push(MeshVertex {
+                data: 0,
                 position: [ring * u.cos(), 0.14 * v.sin(), ring * u.sin()],
                 normal,
                 uv: [
@@ -3336,6 +3450,7 @@ fn plane_mesh() -> MeshAsset {
         vertices: corners
             .into_iter()
             .map(|(position, uv)| MeshVertex {
+                data: 0,
                 position,
                 normal: [0.0, 1.0, 0.0],
                 uv,
@@ -3358,6 +3473,7 @@ fn quad_mesh() -> MeshAsset {
         vertices: corners
             .into_iter()
             .map(|(position, uv)| MeshVertex {
+                data: 0,
                 position,
                 normal: [0.0, 0.0, 1.0],
                 uv,
@@ -3439,6 +3555,7 @@ fn fallback_cube() -> MeshAsset {
             [0.0, 0.0],
         ]) {
             vertices.push(MeshVertex {
+                data: 0,
                 position,
                 normal,
                 uv,
@@ -4411,6 +4528,7 @@ mod tests {
                     uv: [x * uv_scale, v(y)],
                     tangent: [0.0; 4],
                     color: [1.0; 4],
+                    data: 0,
                 })
                 .to_vec()
         };

@@ -6,9 +6,11 @@
 
 layout(local_size_x = 64) in;
 
-// `SceneVertex`: position, normal, uv, tangent, color in 16 floats.
-layout(set = 0, binding = 0) readonly buffer Base { float base[]; };
-layout(set = 0, binding = 1) writeonly buffer Out { float deformed[]; };
+// `SceneVertex` in 16 words: position, normal, uv and tangent as floats,
+// then the color as four halves, the vertex data word and a spare word.
+// Words, so the halves and data bits copy through unchanged.
+layout(set = 0, binding = 0) readonly buffer Base { uint base[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint deformed[]; };
 layout(set = 0, binding = 2) readonly buffer Joints { uvec4 joints[]; };
 layout(set = 0, binding = 3) readonly buffer Weights { vec4 weights[]; };
 // Per blend shape, per vertex: position offset, then normal offset.
@@ -36,9 +38,12 @@ void main() {
         return;
     }
     uint at = v * 16;
-    vec3 position = vec3(base[at], base[at + 1], base[at + 2]);
-    vec3 normal = vec3(base[at + 3], base[at + 4], base[at + 5]);
-    vec3 tangent = vec3(base[at + 8], base[at + 9], base[at + 10]);
+    vec3 position =
+        uintBitsToFloat(uvec3(base[at], base[at + 1], base[at + 2]));
+    vec3 normal =
+        uintBitsToFloat(uvec3(base[at + 3], base[at + 4], base[at + 5]));
+    vec3 tangent =
+        uintBitsToFloat(uvec3(base[at + 8], base[at + 9], base[at + 10]));
     for (uint shape = 0; shape < counts.z; shape++) {
         float weight = shape_weights[shape];
         if (weight == 0.0) {
@@ -74,13 +79,16 @@ void main() {
     for (uint i = 0; i < 16; i++) {
         deformed[at + i] = base[at + i];
     }
-    deformed[at] = position.x;
-    deformed[at + 1] = position.y;
-    deformed[at + 2] = position.z;
-    deformed[at + 3] = normal.x;
-    deformed[at + 4] = normal.y;
-    deformed[at + 5] = normal.z;
-    deformed[at + 8] = tangent.x;
-    deformed[at + 9] = tangent.y;
-    deformed[at + 10] = tangent.z;
+    uvec3 moved = floatBitsToUint(position);
+    uvec3 turned = floatBitsToUint(normal);
+    uvec3 bent = floatBitsToUint(tangent);
+    deformed[at] = moved.x;
+    deformed[at + 1] = moved.y;
+    deformed[at + 2] = moved.z;
+    deformed[at + 3] = turned.x;
+    deformed[at + 4] = turned.y;
+    deformed[at + 5] = turned.z;
+    deformed[at + 8] = bent.x;
+    deformed[at + 9] = bent.y;
+    deformed[at + 10] = bent.z;
 }

@@ -47,6 +47,9 @@ change only what you need.
 | `vec3 view_direction` | unit vector from the surface to the camera |
 | `vec4 vertex_color` | vertex color times the material and object color |
 | `float time` | seconds since the game started |
+| `uint block_id` | bits 0-15 of the mesh vertex `data` |
+| `uint flags` | the `RUSTING_FLAG_*` bits of the mesh vertex `data`, not shifted |
+| `vec4 tangent` | the vertex tangent in world space, `w` its handedness; a mesh without a normal map may carry other per-vertex data here. Engines that have it define `RUSTING_SURFACE_TANGENT` |
 
 | `Surface s` | |
 | --- | --- |
@@ -55,11 +58,31 @@ change only what you need.
 | `float metallic` | clamped to 0..1 after the shader |
 | `float roughness` | clamped to 0.04..1 after the shader |
 | `vec3 emissive` | glow, linear RGB; above 1 blooms |
+| `vec4 subsurface` | light let through thin surfaces such as leaves: `rgb` the linear tint (0, the default, is off), `a` the thickness in metres |
 
 The shader may also sample the material's textures: `base_color_texture`,
 `normal_texture`, `metallic_roughness_texture`, `occlusion_texture` and
 `emissive_texture`. `RUSTING_SHADER_VERSION` is defined as 1. The
 definitions live in `src/shaders/surface.glsl`.
+
+`subsurface` lights the side facing away from the sun: for each directional
+light the engine adds `subsurface.rgb * light * t`, where
+`t = 0.5 * max(dot(-N, L), 0) + pow(max(dot(-V, L), 0), 8)`, so a leaf
+glows when lit from behind and most of all when the viewer looks toward
+the sun through it. The shadowed light's term is shadowed by one tap at
+`subsurface.a` metres past the surface toward the light, so a leaf deep in
+a canopy stays dark. Point and spot lights ignore it. Engines that have the
+field define `RUSTING_SURFACE_SUBSURFACE`; guard writes to it with
+`#ifdef RUSTING_SURFACE_SUBSURFACE` to stay buildable on older engines.
+
+A surface can dim the directional lights on its fragment, for cloud
+shadows for example, by setting the global `float rusting_sun_light`
+(1 by default, defined with `RUSTING_SUN_LIGHT`). It scales their diffuse,
+specular and transmitted light; ambient, reflections and point and spot
+lights stay as they are. `vec4 cloud_noise(vec3 p)` (defined with
+`RUSTING_CLOUD_NOISE`) reads the same tiling 3D noise the pack's cloud
+layer marches, one tile per unit, so shadows can follow the clouds the sky
+shows; without a cloud layer it returns 1.
 
 Version 1 keeps these names and meanings. Later versions may add fields at
 the end of either struct; a change that breaks a version 1 shader gets a new
@@ -253,6 +276,7 @@ them. The shader also runs where the scene has no fog.
 | `float distance` | metres from `start` to the surface; 10000 for the background |
 | `bool background` | true for the background, which lies infinitely far away |
 | `float time` | seconds since the game started |
+| `vec4 surface_color` | vertex color of the surface the ray ends on, such as baked light; 1 for the background. Engines that have it define `RUSTING_FOG_SURFACE_COLOR` |
 
 The definitions live in `src/shaders/fog_shader.glsl`, and the shader can
 call the helpers of `src/shaders/fog.glsl`. While a fog shader is set,

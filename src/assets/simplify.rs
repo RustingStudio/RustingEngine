@@ -122,6 +122,7 @@ fn cluster(mesh: &MeshAsset, grid: u32) -> MeshAsset {
             .try_normalize(1e-6)
             .unwrap_or_else(nalgebra::Vector3::x);
             MeshVertex {
+                data: 0,
                 position: sum.position.map(|value| value * scale),
                 normal: normal.into(),
                 uv: sum.uv.map(|value| value * scale),

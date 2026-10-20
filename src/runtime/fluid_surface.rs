@@ -254,6 +254,7 @@ fn tetrahedron(
         for (position, gradient) in tri {
             let normal = normalize([-gradient[0], -gradient[1], -gradient[2]]);
             out.push(MeshVertex {
+                data: 0,
                 position,
                 normal,
                 uv: [0.0; 2],

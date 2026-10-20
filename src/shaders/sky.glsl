@@ -1,4 +1,7 @@
 // Procedural daylight sky, shared by the sky bake and the background pass.
+// Guarded: sky_access.glsl includes it too.
+#ifndef RUSTING_SKY_GLSL
+#define RUSTING_SKY_GLSL
 //
 // Single scattering with one sample per ray: air (Rayleigh, blue) and haze
 // (Mie, grey, forward-peaked) scatter the sun toward the eye, and both
@@ -95,3 +98,4 @@ vec3 sky_cloud_color(vec3 direction, vec3 sun, vec3 sun_color, float haze,
             + 2.0 * glow * (1.0 - density))
         + 0.5 * sky_radiance(vec3(0.0, 1.0, 0.0), sun, sun_color, haze, ground);
 }
+#endif

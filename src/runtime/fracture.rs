@@ -1016,6 +1016,7 @@ fn piece_mesh(cell: &Cell, source: Option<&Surface>) -> MeshAsset {
             .map(|source| (source, source.facing(normal)));
         mesh.vertices.extend(face.points.iter().map(|p| {
             let cut = MeshVertex {
+                data: 0,
                 position: (*p).into(),
                 normal: normal.into(),
                 uv: [p.dot(&u), p.dot(&v)],
@@ -1666,6 +1667,7 @@ impl<'a> Surface<'a> {
             ]
         });
         Some(MeshVertex {
+            data: 0,
             position: p.into(),
             normal: shade.into(),
             uv,

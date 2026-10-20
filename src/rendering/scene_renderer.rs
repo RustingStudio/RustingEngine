@@ -46,7 +46,7 @@ use vulkano::image::sampler::{
 use vulkano::image::view::{ImageView, ImageViewCreateInfo, ImageViewType};
 use vulkano::image::{
     Image, ImageCreateInfo, ImageLayout, ImageSubresourceLayers,
-    ImageSubresourceRange, ImageUsage, SampleCount, SampleCounts,
+    ImageSubresourceRange, ImageType, ImageUsage, SampleCount, SampleCounts,
 };
 use vulkano::instance::debug::DebugUtilsLabel;
 use vulkano::memory::allocator::{
@@ -116,9 +116,11 @@ impl Display for SceneRenderError {
 
 impl Error for SceneRenderError {}
 
+/// A mesh vertex as the GPU reads it: 64 bytes, so it divides the
+/// 256-byte mesh page alignment and `vertex_offset` stays exact.
 #[repr(C)]
 #[derive(BufferContents, Vertex, Clone, Copy)]
-struct SceneVertex {
+pub(super) struct SceneVertex {
     #[format(R32G32B32_SFLOAT)]
     position: [f32; 3],
     #[format(R32G32B32_SFLOAT)]
@@ -127,8 +129,75 @@ struct SceneVertex {
     uv: [f32; 2],
     #[format(R32G32B32A32_SFLOAT)]
     tangent: [f32; 4],
-    #[format(R32G32B32A32_SFLOAT)]
-    color: [f32; 4],
+    /// Half floats, which keep colors above 1 and splat weights.
+    #[format(R16G16B16A16_SFLOAT)]
+    color: [u16; 4],
+    /// Block id and flag bits (`MeshVertex::data`), at location 6.
+    #[format(R32_UINT)]
+    data: u32,
+    /// Pads the vertex to 64 bytes; no shader reads it.
+    #[format(R32_UINT)]
+    reserved: u32,
+}
+
+impl SceneVertex {
+    fn new(vertex: &crate::assets::MeshVertex) -> Self {
+        Self {
+            position: vertex.position,
+            normal: vertex.normal,
+            uv: vertex.uv,
+            tangent: vertex.tangent,
+            color: vertex.color.map(f16_bits),
+            data: vertex.data,
+            reserved: 0,
+        }
+    }
+
+    /// The vertex as 16 words, the layout GPU skinning reads and writes.
+    pub(super) fn words(vertex: &crate::assets::MeshVertex) -> [u32; 16] {
+        let v = Self::new(vertex);
+        let [p, n, uv, t] = [&v.position[..], &v.normal, &v.uv, &v.tangent];
+        let mut words = [0; 16];
+        for (word, value) in
+            words.iter_mut().zip(p.iter().chain(n).chain(uv).chain(t))
+        {
+            *word = value.to_bits();
+        }
+        words[12] = u32::from(v.color[0]) | u32::from(v.color[1]) << 16;
+        words[13] = u32::from(v.color[2]) | u32::from(v.color[3]) << 16;
+        words[14] = v.data;
+        words
+    }
+}
+
+/// `value` as IEEE half-float bits, rounded to nearest even.
+fn f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let mantissa = bits & 0x7f_ffff;
+    if exponent == 0xff {
+        return sign | 0x7c00 | if mantissa == 0 { 0 } else { 0x200 };
+    }
+    let half_exponent = exponent - 127 + 15;
+    if half_exponent >= 0x1f {
+        return sign | 0x7c00;
+    }
+    // Drops `shift` low bits of `mantissa`, rounding half to even.
+    let round = |mantissa: u32, shift: u32| {
+        let kept = mantissa >> shift;
+        let half = 1 << (shift - 1);
+        kept + u32::from(mantissa & half != 0 && mantissa & (3 * half - 1) != 0)
+    };
+    if half_exponent <= 0 {
+        let shift = (14 - half_exponent) as u32;
+        if shift > 24 {
+            return sign;
+        }
+        return sign | round(mantissa | 0x80_0000, shift) as u16;
+    }
+    // A carry out of the mantissa bumps the exponent, up to infinity.
+    sign | round((half_exponent as u32) << 23 | mantissa, 13) as u16
 }
 
 /// One entry of the per-frame visible list: the instance a main-pass draw
@@ -296,6 +365,83 @@ pub struct RenderCounters {
     // ponytail: vulkano does not track dedicated allocations (large
     // images) in its pools; count them at creation if they matter.
     pub gpu_memory_bytes: u64,
+}
+
+/// GPU memory by what holds it; see [`SceneRenderer::gpu_memory`].
+#[derive(
+    bevy_ecs::prelude::Resource, Clone, Copy, Debug, Default, PartialEq, Eq,
+)]
+pub struct GpuMemory {
+    /// Device memory the renderer's allocator holds in blocks.
+    pub reserved_bytes: u64,
+    /// The part of those blocks in use.
+    pub used_bytes: u64,
+    /// Vertex and index bytes of the meshes on the GPU.
+    pub mesh_bytes: u64,
+    /// The mesh pages they live in; more than `mesh_bytes` by the space
+    /// that replaced meshes left behind.
+    pub mesh_page_bytes: u64,
+    /// Material textures.
+    pub texture_bytes: u64,
+    /// The sun's shadow map.
+    pub shadow_bytes: u64,
+    /// Device-local memory the driver counts for this process, all
+    /// allocators and the swapchain included; 0 without
+    /// `VK_EXT_memory_budget`.
+    pub process_bytes: u64,
+    /// Device-local memory the driver says this process can use.
+    pub budget_bytes: u64,
+}
+
+/// The GPU the renderer draws on, for bug reports.
+#[derive(bevy_ecs::prelude::Resource, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuInfo {
+    /// Device name, such as `NVIDIA GeForce RTX 3060`.
+    pub name: String,
+    /// Driver name and version text, such as `NVIDIA 580.95.05`.
+    pub driver: String,
+    /// The Vulkan version the device supports.
+    pub vulkan: String,
+}
+
+/// This process's device-local usage and budget from
+/// `VK_EXT_memory_budget`, or zeros when the device lacks it.
+fn device_local_budget(device: &Device) -> (u64, u64) {
+    let physical = device.physical_device();
+    if !physical.supported_extensions().ext_memory_budget {
+        return (0, 0);
+    }
+    let mut budget =
+        ash::vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut properties = ash::vk::PhysicalDeviceMemoryProperties2 {
+        p_next: (&mut budget
+            as *mut ash::vk::PhysicalDeviceMemoryBudgetPropertiesEXT)
+            .cast(),
+        ..Default::default()
+    };
+    let instance = physical.instance();
+    // SAFETY: the handle is valid for the instance's lifetime and both
+    // structs outlive the call; the extension is supported.
+    unsafe {
+        if instance.api_version() >= vulkano::Version::V1_1 {
+            (instance.fns().v1_1.get_physical_device_memory_properties2)(
+                vulkano::VulkanObject::handle(&**physical),
+                &mut properties,
+            );
+        } else {
+            return (0, 0);
+        }
+    }
+    let heaps = &properties.memory_properties;
+    (0..heaps.memory_heap_count as usize)
+        .filter(|&i| {
+            heaps.memory_heaps[i]
+                .flags
+                .contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL)
+        })
+        .fold((0, 0), |(used, total), i| {
+            (used + budget.heap_usage[i], total + budget.heap_budget[i])
+        })
 }
 
 /// [`RenderCounters::upload_bytes`] by what the bytes are for; the parts
@@ -708,6 +854,26 @@ pub fn shadow_settings_for(
         ShadowQuality::Medium => QualityProfile::Balanced,
         ShadowQuality::High => QualityProfile::High,
     })
+}
+
+/// `settings` with the reach and cascade count overridden where
+/// `distance` or `cascades` is above 0 (`RenderSettings::shadow_distance`
+/// and `shadow_cascades`); cascades stay within the atlas's four.
+pub fn shadow_reach(
+    settings: (u32, f32, usize),
+    distance: f32,
+    cascades: u32,
+) -> (u32, f32, usize) {
+    let (size, reach, count) = settings;
+    (
+        size,
+        if distance > 0.0 { distance } else { reach },
+        if cascades > 0 {
+            (cascades as usize).min(SHADOW_CASCADES)
+        } else {
+            count
+        },
+    )
 }
 
 pub fn shadow_settings(profile: QualityProfile) -> (u32, f32, usize) {
@@ -1129,6 +1295,22 @@ struct PreparedMaterial {
     views: [usize; MATERIAL_TEXTURES],
     /// The material's surface shader; empty for the built-in one.
     shader: String,
+    /// The shader pack program that draws it (`entities`, `terrain`, ...).
+    program: &'static str,
+}
+
+/// The shader pack program of `material`: its `program`, else `entities`
+/// for opaque and cut-out materials and `translucent` for blended ones.
+fn material_program(material: &MaterialAsset) -> &'static str {
+    match material.program.as_str() {
+        "terrain" => "terrain",
+        "water" => "water",
+        "translucent" => "translucent",
+        "hand" => "hand",
+        "entities" => "entities",
+        _ if matches!(material.alpha_mode, AlphaMode::Blend) => "translucent",
+        _ => "entities",
+    }
 }
 
 const MATERIAL_TEXTURES: usize = 7;
@@ -1320,6 +1502,8 @@ struct PreparedRenderInstances {
     wetness: f32,
     /// `RenderWorld::viewmodels` the flags in `physics.w` were packed for.
     viewmodels: Vec<bevy_ecs::entity::Entity>,
+    /// Camera position the opaque batches were sorted front to back from.
+    sort_eye: [f32; 3],
     /// [`water_wave_layout`] the wave slots in `normal` were packed for.
     water_waves: Vec<WaterWaveSlot>,
     material_revisions: Vec<(Handle<MaterialAsset>, u64)>,
@@ -1830,6 +2014,20 @@ fn same_buffer<T: ?Sized>(a: &Subbuffer<T>, b: &Subbuffer<T>) -> bool {
 
 type FrameFence = Arc<FenceSignalFuture<Box<dyn GpuFuture>>>;
 
+/// A shader pack's texture atlas and the pack it was built for.
+type PackTextures = (
+    Arc<super::shader_pack::ShaderPack>,
+    (Arc<ImageView>, Arc<Sampler>),
+);
+
+/// A shadow caster draw merged into one indirect call per page and pipeline.
+type MergedShadowDraw<'a> = (
+    &'a Arc<GraphicsPipeline>,
+    Option<&'a Arc<DescriptorSet>>,
+    &'a PreparedMesh,
+    DrawIndexedIndirectCommand,
+);
+
 /// Submitted frames allowed in flight before [`SceneRenderer::render`] waits.
 pub const FRAMES_IN_FLIGHT: usize = 2;
 
@@ -2085,6 +2283,8 @@ pub struct SceneRenderer {
     /// Depth-only pass into `shadow_map`; shares the main pipeline layout.
     /// The second one keeps back faces, for double-sided materials.
     shadow_pipeline: [Arc<GraphicsPipeline>; 2],
+    /// The same for Mask materials, alpha-tested by shadow.frag.
+    masked_shadow_pipeline: [Arc<GraphicsPipeline>; 2],
     shadow_framebuffer: Arc<Framebuffer>,
     shadow_map: Arc<ImageView>,
     shadow_sampler: Arc<Sampler>,
@@ -2173,6 +2373,11 @@ pub struct SceneRenderer {
     screens_drawn: Vec<(bevy_ecs::entity::Entity, u64)>,
     /// 1x1 white texture bound in place of every missing material map.
     white_texture: (Arc<ImageView>, Arc<Sampler>),
+    /// 1x1x1 white volume bound as the cloud noise without a cloud layer.
+    white_volume: Arc<ImageView>,
+    /// The atlas of the active shader pack's `textures` and the pack it
+    /// was built for; see [`SceneRenderer::pack_textures`].
+    pack_textures: Option<PackTextures>,
     /// The procedural sky's lighting image, made on first use.
     sky_bake: Option<SkyBake>,
     /// Per-slot stand-ins for a map that is referenced but missing or
@@ -2224,6 +2429,11 @@ pub struct SceneRenderer {
     post_shader: ShaderPipeline,
     /// The same for the sky shader.
     sky_shader: ShaderPipeline,
+    /// Shader pack hooks, `frame` history, shadow and composite pipelines.
+    pack: super::composite::PackRenderer,
+    /// Alpha-tested twins of `pack.shadow`, by revision and program.
+    pack_masked_shadow:
+        HashMap<(u64, &'static str), Option<[Arc<GraphicsPipeline>; 2]>>,
     last_physics_tick: u64,
     last_frame_passes: Vec<FramePass>,
     /// Image the next frame is stretched over after it renders, for
@@ -2422,7 +2632,9 @@ impl SceneRenderer {
                 memory_allocator.clone(),
                 SubbufferAllocatorCreateInfo {
                     arena_size: TRANSIENT_ARENA_BYTES,
+                    // Uniform: the shader pack `frame` block.
                     buffer_usage: BufferUsage::STORAGE_BUFFER
+                        | BufferUsage::UNIFORM_BUFFER
                         | BufferUsage::VERTEX_BUFFER
                         | BufferUsage::TRANSFER_DST,
                     memory_type_filter: MemoryTypeFilter::PREFER_HOST
@@ -2451,6 +2663,8 @@ impl SceneRenderer {
             &mut pending_texture_uploads,
         )?;
         let white_texture = (white_view, default_sampler.clone());
+        let white_volume =
+            white_volume(&memory_allocator, &mut pending_texture_uploads)?;
         // Two white layers make an array view for the terrain bindings.
         let white_layers = create_texture(
             &memory_allocator,
@@ -2544,6 +2758,15 @@ impl SceneRenderer {
         name_object(&*depth_pyramid_reduce_pipeline, "Depth pyramid reduce");
         name_object(&*shadow_pipeline[0], "Shadow");
         name_object(&*shadow_pipeline[1], "Shadow double-sided");
+        let masked_shadow_pipeline = create_shadow_pipelines(
+            queue.device(),
+            shadow_framebuffer.render_pass(),
+            pipeline.layout(),
+            None,
+            true,
+        )?;
+        name_object(&*masked_shadow_pipeline[0], "Shadow masked");
+        name_object(&*masked_shadow_pipeline[1], "Shadow masked double-sided");
         for (index, context) in frame_contexts.iter().enumerate() {
             if let Some(pool) = &context.timestamps {
                 name_object(&**pool, &format!("Pass timestamps {index}"));
@@ -2584,6 +2807,8 @@ impl SceneRenderer {
                 default_sampler,
             )]),
             pending_texture_uploads,
+            white_volume,
+            pack_textures: None,
             queue,
             memory_allocator,
             passes,
@@ -2607,6 +2832,7 @@ impl SceneRenderer {
             temporal: None,
             temporal_frame: 0,
             shadow_pipeline,
+            masked_shadow_pipeline,
             shadow_framebuffer,
             shadow_map,
             shadow_sampler,
@@ -2663,6 +2889,8 @@ impl SceneRenderer {
             particle_shaders: HashMap::new(),
             post_shader: None,
             sky_shader: None,
+            pack: Default::default(),
+            pack_masked_shadow: HashMap::new(),
             last_physics_tick: 0,
             last_frame_passes: Vec::new(),
             upscale_to: None,
@@ -2775,6 +3003,59 @@ impl SceneRenderer {
             visible_instances: self.culling_stats.visible,
             gpu_memory_bytes,
             ..self.counters
+        }
+    }
+
+    /// Where the renderer's GPU memory goes: its allocator's blocks, the
+    /// mesh pages, the textures and the shadow map, plus what the driver
+    /// reports for the whole process when it has `VK_EXT_memory_budget`.
+    pub fn gpu_memory(&self) -> GpuMemory {
+        let mut memory = GpuMemory::default();
+        for block in self
+            .memory_allocator
+            .pools()
+            .iter()
+            .flat_map(|pool| pool.blocks())
+        {
+            let size = block.device_memory().allocation_size();
+            memory.reserved_bytes += size;
+            memory.used_bytes += size - block.suballocator().free_size();
+        }
+        let mut pages = std::collections::HashSet::new();
+        for mesh in self.prepared_meshes.values() {
+            memory.mesh_bytes += mesh.vertices.size() + mesh.indices.size();
+            let page = mesh.vertices.buffer();
+            if pages.insert(Arc::as_ptr(page)) {
+                memory.mesh_page_bytes += page.size();
+            }
+        }
+        let image = |view: &ImageView| -> DeviceSize {
+            view.image()
+                .memory_requirements()
+                .iter()
+                .map(|r| r.layout.size())
+                .sum()
+        };
+        memory.texture_bytes = self
+            .prepared_textures
+            .values()
+            .filter_map(|texture| texture.view.as_deref())
+            .map(image)
+            .sum();
+        memory.shadow_bytes = image(&self.shadow_map);
+        (memory.process_bytes, memory.budget_bytes) =
+            device_local_budget(self.memory_allocator.device());
+        memory
+    }
+
+    /// The device's name, driver and Vulkan version.
+    pub fn gpu_info(&self) -> GpuInfo {
+        let p = self.queue.device().physical_device().properties();
+        let driver = [p.driver_name.clone(), p.driver_info.clone()];
+        GpuInfo {
+            name: p.device_name.clone(),
+            driver: driver.into_iter().flatten().collect::<Vec<_>>().join(" "),
+            vulkan: p.api_version.to_string(),
         }
     }
 
@@ -3322,21 +3603,82 @@ impl SceneRenderer {
             Some(msaa) if samples > 1 => msaa.clone(),
             _ => self.passes.clone(),
         };
-        let post_shader =
-            self.post_pipeline(&active, samples, &render_world.post_shader);
+        // The active shader pack's hooks stand in for scene shaders the
+        // scene does not set; a scene shader always wins.
+        let pack = self.pack.hooks(render_world.shader_pack.as_ref());
+        let pack_textures =
+            self.pack_textures(render_world.shader_pack.as_ref());
+        let pack_hooks = pack.as_deref();
+        let fog_source = match pack_hooks {
+            Some(pack) if render_world.fog_shader.is_empty() => {
+                pack.fog.as_str()
+            }
+            _ => render_world.fog_shader.as_str(),
+        };
+        let post_source = match pack_hooks {
+            Some(pack) if render_world.post_shader.is_empty() => {
+                pack.post.as_str()
+            }
+            _ => render_world.post_shader.as_str(),
+        };
+        let sky_source = match pack_hooks {
+            Some(pack) if render_world.sky_shader.is_empty() => {
+                pack.sky.as_str()
+            }
+            _ => render_world.sky_shader.as_str(),
+        };
+        let post_shader = self.post_pipeline(&active, samples, post_source);
+        // The pack's cloud layer, drawn before the scene and read by the sky.
+        // While the game says no sky is visible, the layer and the sky LUT
+        // keep their last images instead of drawing.
+        let sky_hidden = render_world
+            .shader_world
+            .is_some_and(|world| world.sky_hidden);
+        let mut cloud_held = false;
+        let cloud_layer = pack_hooks.is_some_and(|hooks| {
+            super::cloud_layer::cloud_layer(
+                &mut self.pack.cloud_layer,
+                &self.queue,
+                &self.memory_allocator,
+                hooks,
+                extent,
+            )
+            .map(|layer| cloud_held = sky_hidden && layer.hold())
+            .is_some()
+        });
         let sky_shader = self.sky_pipeline(
             &active,
             samples,
-            &render_world.sky_shader,
-            &render_world.fog_shader,
+            sky_source,
+            pack_hooks.map_or("", |pack| &pack.clouds),
+            fog_source,
+            cloud_layer,
         );
+        // Emitters without a particle shader take the pack's, kept under a
+        // placeholder entity.
+        let with_pack_particles;
+        let particle_sources = match pack_hooks {
+            Some(pack) if !pack.particle.is_empty() => {
+                let mut sources = render_world.particle_shaders.clone();
+                sources.insert(
+                    bevy_ecs::entity::Entity::PLACEHOLDER,
+                    pack.particle.clone(),
+                );
+                with_pack_particles = sources;
+                &with_pack_particles
+            }
+            _ => &render_world.particle_shaders,
+        };
         let particle_shaders = particle_pipelines(
             &mut self.particle_shaders,
             &self.queue,
             &active,
             samples,
-            &render_world.particle_shaders,
+            particle_sources,
         );
+        let pack_particles = particle_shaders
+            .get(&bevy_ecs::entity::Entity::PLACEHOLDER)
+            .cloned();
         // Resolve attachments are neither cleared nor loaded.
         let clears = |hdr: Option<vulkano::format::ClearValue>, depth| {
             let mut values = vec![None, hdr, depth];
@@ -3559,8 +3901,65 @@ impl SceneRenderer {
         }
         let frame = self.prepared_frames.get_mut(&frame_key).unwrap();
         frame.last_used = frames_rendered;
-        let graphics_set = frame.graphics_set.clone();
+        let mut graphics_set = frame.graphics_set.clone();
         let framebuffer = frame.framebuffer.clone();
+        // With a shader pack, this frame's `frame` block joins set 0.
+        let frame_block = match pack_hooks {
+            Some(_) => {
+                let bound = frame.bound.clone();
+                let block =
+                    self.pack.frame_block(&super::composite::FrameInputs {
+                        camera: camera
+                            .map_or_else(Matrix4::identity, |camera| {
+                                Matrix4::from(camera.transform.matrix)
+                            }),
+                        clip,
+                        near_far: cluster_depth_range(camera),
+                        sun: render_world.directional_lights.first().map(
+                            |sun| {
+                                let [x, y, z] =
+                                    light_direction(sun.transform.matrix);
+                                (
+                                    [-x, -y, -z],
+                                    sun.light.illuminance,
+                                    sun.light.color,
+                                )
+                            },
+                        ),
+                        world: render_world.shader_world.as_ref(),
+                        seconds: render_world.elapsed_seconds,
+                        extent,
+                    });
+                let buffer = self.frame_contexts[self.frame_index]
+                    .transient
+                    .allocate_sized::<super::composite::FrameBlock>()
+                    .map_err(|error| SceneRenderError(error.to_string()))?;
+                self.counters.upload(Upload::Uniforms, buffer.size());
+                *buffer
+                    .write()
+                    .map_err(|error| SceneRenderError(error.to_string()))? =
+                    block;
+                graphics_set = DescriptorSet::new(
+                    self.descriptor_allocator.clone(),
+                    active.pipeline.layout().set_layouts()[0].clone(),
+                    [
+                        WriteDescriptorSet::buffer(0, bound.0),
+                        WriteDescriptorSet::buffer(1, bound.1),
+                        WriteDescriptorSet::buffer(2, bound.2),
+                        WriteDescriptorSet::buffer(14, bound.3),
+                        WriteDescriptorSet::buffer(16, bound.4),
+                        WriteDescriptorSet::buffer(
+                            super::composite::SCENE_FRAME_BINDING,
+                            buffer.clone(),
+                        ),
+                    ],
+                    [],
+                )
+                .map_err(|error| SceneRenderError(error.to_string()))?;
+                Some(buffer)
+            }
+            None => None,
+        };
         let orthographic = camera.is_some_and(|camera| {
             matches!(camera.projection, Projection::Orthographic { .. })
         });
@@ -3659,8 +4058,11 @@ impl SceneRenderer {
         }
         let gpu_cull = cull_sets.last();
         let early_cull = occlusion.then(|| &cull_sets[0]);
-        let (shadow_size, shadow_distance, cascade_count) =
-            shadow_settings_for(render_world.shadows, quality);
+        let (shadow_size, shadow_distance, cascade_count) = shadow_reach(
+            shadow_settings_for(render_world.shadows, quality),
+            render_world.shadow_distance,
+            render_world.shadow_cascades,
+        );
         if self.shadow_framebuffer.extent()[0] != shadow_size {
             // In-flight frames keep the old map alive through their command
             // buffers.
@@ -3823,8 +4225,19 @@ impl SceneRenderer {
                 strength: motion_blur.map_or(0.0, |blur| blur.intensity),
             };
         let fxaa = lit && render_world.antialiasing == Antialiasing::Fxaa;
+        // Composite passes run before bloom, so tone mapping reads the copy
+        // made after them.
+        // Passes whose `when` options are off or the game turned off are
+        // not recorded; with none left the frame has no composite at all.
+        let composite_live = pack_hooks
+            .map(|pack| pack.composite_live(&render_world.composite_off))
+            .unwrap_or_default();
+        let composite = pack_hooks
+            .filter(|_| lit && composite_live.contains(&true))
+            .zip(frame_block.as_ref());
         // A post shader may read any pixel through `scene_at`.
         let sampled = fxaa
+            || composite.is_some()
             || post_shader.is_some()
             || taa
             || grade.chromatic_aberration > 0.0
@@ -3864,6 +4277,7 @@ impl SceneRenderer {
                 render_world.elapsed_seconds,
             )
         });
+        let mut sky_lut_bound = false;
         let environment = render_world
             .environment
             .and_then(|(texture, intensity, background)| {
@@ -3876,8 +4290,24 @@ impl SceneRenderer {
             })
             .map(Ok)
             .or_else(|| {
-                // Without an environment map, the sky lights the scene.
+                // Without an environment map, the sky lights the scene:
+                // the pack's sky LUT when it has one, else the sky bake.
                 sky?;
+                if let Some(lut) = pack_hooks.and_then(|hooks| {
+                    super::sky_lut::sky_lut(
+                        &mut self.pack.sky_lut,
+                        &self.queue,
+                        &self.memory_allocator,
+                        hooks,
+                    )
+                }) {
+                    sky_lut_bound = true;
+                    return Some(Ok((
+                        (lut.view.clone(), lut.sampler.clone()),
+                        1.0,
+                        false,
+                    )));
+                }
                 let bake = match &mut self.sky_bake {
                     Some(bake) => bake,
                     None => match SkyBake::new(
@@ -4086,16 +4516,58 @@ impl SceneRenderer {
             .write()
             .map_err(|error| SceneRenderError(error.to_string()))?
             .copy_from_slice(&cluster_list);
+        let cloud_environment = environment.as_ref().map_or_else(
+            || self.white_texture.clone(),
+            |(texture, ..)| texture.clone(),
+        );
+        let cloud_output = self
+            .pack
+            .cloud_layer
+            .as_ref()
+            .and_then(|(.., layer)| layer.as_ref())
+            .filter(|_| cloud_layer)
+            .map_or_else(|| self.white_texture.clone(), |layer| layer.output());
+        let cloud_noise = self
+            .pack
+            .cloud_layer
+            .as_ref()
+            .and_then(|(.., layer)| layer.as_ref())
+            .map_or_else(
+                || (self.white_volume.clone(), self.white_texture.1.clone()),
+                |layer| layer.noise(),
+            );
         let shadow_set = DescriptorSet::new(
             self.descriptor_allocator.clone(),
             active.pipeline.layout().set_layouts()[2].clone(),
             [
                 WriteDescriptorSet::image_view_sampler(
+                    PACK_TEXTURES_BINDING,
+                    pack_textures.0,
+                    pack_textures.1,
+                ),
+                WriteDescriptorSet::image_view_sampler(
+                    super::cloud_layer::CLOUD_NOISE_BINDING,
+                    cloud_noise.0,
+                    cloud_noise.1,
+                ),
+                // Only read by the sky built for a cloud layer.
+                WriteDescriptorSet::image_view_sampler(
+                    super::cloud_layer::CLOUD_LAYER_BINDING,
+                    cloud_output.0,
+                    cloud_output.1,
+                ),
+                WriteDescriptorSet::image_view_sampler(
                     0,
                     self.shadow_map.clone(),
                     self.shadow_sampler.clone(),
                 ),
-                WriteDescriptorSet::buffer(1, shadow_upload),
+                WriteDescriptorSet::buffer(1, shadow_upload.clone()),
+                // The same map read as plain depth for the blocker search.
+                WriteDescriptorSet::image_view_sampler(
+                    13,
+                    self.shadow_map.clone(),
+                    self.post_pipelines.nearest.clone(),
+                ),
                 {
                     let (view, sampler) = environment.map_or_else(
                         || self.white_texture.clone(),
@@ -4685,8 +5157,44 @@ impl SceneRenderer {
             passes: Vec::new(),
             marks: Vec::new(),
         };
-        if let (Some(params), Some(bake)) = (sky, &mut self.sky_bake) {
+        let sky_lut =
+            self.pack.sky_lut.as_mut().and_then(|(_, lut)| lut.as_mut());
+        if let (Some(params), Some(lut), Some(frame), true) =
+            (sky, sky_lut, &frame_block, sky_lut_bound)
+        {
+            if !(sky_hidden && lut.drawn) {
+                passes.begin(&mut commands, FramePass::SkyLut)?;
+                lut.record(
+                    &mut commands,
+                    &self.descriptor_allocator,
+                    params,
+                    frame.clone(),
+                )?;
+                passes.end(&mut commands)?;
+            }
+        } else if let (Some(params), Some(bake)) = (sky, &mut self.sky_bake) {
             bake.record(&mut commands, params)?;
+        }
+        // Scene shaders sample the noise even while the layer is held.
+        if let Some((.., Some(layer))) = &mut self.pack.cloud_layer {
+            layer.upload_noise(&mut commands)?;
+        }
+        if let (true, false, Some(frame), Some((.., Some(layer)))) = (
+            cloud_layer,
+            cloud_held,
+            &frame_block,
+            &mut self.pack.cloud_layer,
+        ) {
+            passes.begin(&mut commands, FramePass::Clouds)?;
+            layer.record(
+                &mut commands,
+                &self.descriptor_allocator,
+                frame.clone(),
+                shadow_upload.as_bytes().clone(),
+                cloud_environment,
+                [camera.ambient, camera.ground_ambient],
+            )?;
+            passes.end(&mut commands)?;
         }
         let uploads =
             !self.pending_texture_uploads.is_empty() || carry.is_some();
@@ -5008,6 +5516,90 @@ impl SceneRenderer {
                 .properties()
                 .max_draw_indirect_count,
         );
+        // Shadow pipelines of pack programs with a vertex or shadow hook,
+        // and their alpha-tested twins for Mask materials.
+        let mut pack_shadow: HashMap<&'static str, [Arc<GraphicsPipeline>; 2]> =
+            HashMap::new();
+        let mut pack_masked_shadow: HashMap<
+            &'static str,
+            [Arc<GraphicsPipeline>; 2],
+        > = HashMap::new();
+        for (&program, hooks) in
+            pack_hooks.map(|pack| &pack.programs).into_iter().flatten()
+        {
+            if hooks.shadow.is_empty() {
+                continue;
+            }
+            let revision = pack_hooks.map_or(0, |pack| pack.revision);
+            let built = self
+                .pack
+                .shadow
+                .entry((revision, program))
+                .or_insert_with(|| {
+                    vertex_glsl(&hooks.shadow, true)
+                        .and_then(|glsl| {
+                            compile_glsl(self.queue.device(), "vertex", &glsl)
+                        })
+                        .and_then(|module| {
+                            create_shadow_pipelines(
+                                self.queue.device(),
+                                self.shadow_framebuffer.render_pass(),
+                                active.pipeline.layout(),
+                                Some(module),
+                                false,
+                            )
+                            .map_err(|error| error.0)
+                        })
+                        .inspect_err(|error| {
+                            eprintln!("pack shadow shader skipped:\n{error}")
+                        })
+                        .ok()
+                });
+            if let Some(pipelines) = built {
+                pack_shadow.insert(program, pipelines.clone());
+            }
+            let masked = self
+                .pack_masked_shadow
+                .entry((revision, program))
+                .or_insert_with(|| {
+                    masked_shadow_glsl(&hooks.shadow)
+                        .and_then(|glsl| {
+                            compile_glsl(self.queue.device(), "vertex", &glsl)
+                        })
+                        .and_then(|module| {
+                            create_shadow_pipelines(
+                                self.queue.device(),
+                                self.shadow_framebuffer.render_pass(),
+                                active.pipeline.layout(),
+                                Some(module),
+                                true,
+                            )
+                            .map_err(|error| error.0)
+                        })
+                        .inspect_err(|error| {
+                            eprintln!(
+                                "pack masked shadow shader skipped:\n{error}"
+                            )
+                        })
+                        .ok()
+                });
+            if let Some(pipelines) = masked {
+                pack_masked_shadow.insert(program, pipelines.clone());
+            }
+        }
+        // Mask materials cast through their texture's holes and so bind
+        // their texture set; the rest stay depth-only.
+        let masked_set = |material: Handle<MaterialAsset>| {
+            assets
+                .materials
+                .get(material)
+                .is_some_and(|m| matches!(m.alpha_mode, AlphaMode::Mask { .. }))
+                .then(|| {
+                    self.prepared_materials
+                        .get(&material.key())
+                        .map_or(&self.white_material, |prepared| &prepared.set)
+                })
+        };
         // The shadow map is cleared even without a shadowed light, so the
         // main pass always samples initialized depth.
         passes.begin(&mut commands, FramePass::Shadow)?;
@@ -5031,9 +5623,7 @@ impl SceneRenderer {
                 &mut commands,
                 Some(SHADOW_VIEW_PARTS[index.min(SHADOW_VIEWS - 1)]),
             )?;
-            // ponytail: masked casters cast as fully opaque and blended ones
-            // not at all; add an alpha-tested shadow shader when scenes need
-            // foliage shadows.
+            // Blended casters cast nothing.
             // Casters outside the cascade's sides and far plane are skipped.
             // The near plane stays open: a caster between the light and the
             // cascade still shades it.
@@ -5086,14 +5676,25 @@ impl SceneRenderer {
                 .map_err(|error| SceneRenderError(error.to_string()))?;
             // With multi-draw, a cascade's casters draw one call per page
             // and pipeline.
-            let mut merged: Vec<(
-                &Arc<GraphicsPipeline>,
-                &PreparedMesh,
-                DrawIndexedIndirectCommand,
-            )> = Vec::new();
+            let mut merged: Vec<MergedShadowDraw> = Vec::new();
+            let mut bound_set: Option<&Arc<DescriptorSet>> = None;
             for batch in &render_instances.batches {
-                let pipeline = &self.shadow_pipeline
-                    [usize::from(double_sided(batch.material))];
+                let program = self
+                    .prepared_materials
+                    .get(&batch.material.key())
+                    .map_or("entities", |material| material.program);
+                let set = masked_set(batch.material);
+                let pipelines = match set {
+                    Some(_) => pack_masked_shadow
+                        .get(program)
+                        .or(pack_shadow.get(program))
+                        .unwrap_or(&self.masked_shadow_pipeline),
+                    None => pack_shadow
+                        .get(program)
+                        .unwrap_or(&self.shadow_pipeline),
+                };
+                let pipeline =
+                    &pipelines[usize::from(double_sided(batch.material))];
                 let (runs, level) = shadow_runs(
                     batch.first_instance,
                     batch.instance_count,
@@ -5145,6 +5746,7 @@ impl SceneRenderer {
                         );
                         merged.push((
                             pipeline,
+                            set,
                             mesh,
                             mesh.command(count, first),
                         ));
@@ -5157,6 +5759,12 @@ impl SceneRenderer {
                         .map_err(|error| SceneRenderError(error.to_string()))?;
                     bound_shadow = pipeline;
                 }
+                bind_shadow_set(
+                    &mut commands,
+                    active.pipeline.layout(),
+                    &mut bound_set,
+                    set,
+                )?;
                 commands
                     .bind_vertex_buffers(0, mesh.vertices.clone())
                     .map_err(|error| SceneRenderError(error.to_string()))?
@@ -5189,8 +5797,12 @@ impl SceneRenderer {
             }
             // Depth-only casters draw in any order, so each pipeline's
             // casters on one page draw in one call.
-            merged.sort_by_key(|(pipeline, mesh, _)| {
-                (Arc::as_ptr(pipeline), Arc::as_ptr(mesh.vertices.buffer()))
+            merged.sort_by_key(|(pipeline, set, mesh, _)| {
+                (
+                    Arc::as_ptr(pipeline),
+                    set.map_or(std::ptr::null(), Arc::as_ptr),
+                    Arc::as_ptr(mesh.vertices.buffer()),
+                )
             });
             let draw_commands = self
                 .instance_allocator
@@ -5208,11 +5820,12 @@ impl SceneRenderer {
             }
             let mut start = 0;
             for end in 1..=merged.len() {
-                let (pipeline, mesh, _) = merged[start];
+                let (pipeline, set, mesh, _) = merged[start];
                 if end < merged.len()
                     && Arc::ptr_eq(merged[end].0, pipeline)
+                    && merged[end].1.map(Arc::as_ptr) == set.map(Arc::as_ptr)
                     && Arc::ptr_eq(
-                        merged[end].1.vertices.buffer(),
+                        merged[end].2.vertices.buffer(),
                         mesh.vertices.buffer(),
                     )
                 {
@@ -5224,6 +5837,12 @@ impl SceneRenderer {
                         .map_err(|error| SceneRenderError(error.to_string()))?;
                     bound_shadow = pipeline;
                 }
+                bind_shadow_set(
+                    &mut commands,
+                    active.pipeline.layout(),
+                    &mut bound_set,
+                    set,
+                )?;
                 let (vertices, indices) = mesh.page(self.open_page.as_ref());
                 commands
                     .bind_vertex_buffers(0, vertices)
@@ -5284,7 +5903,8 @@ impl SceneRenderer {
             &active,
             samples,
             &self.prepared_materials,
-            &render_world.fog_shader,
+            fog_source,
+            pack_hooks,
         );
         // `pipeline`, or the material's surface shader pipeline for `pass`;
         // a double-sided material takes the twin that keeps back faces. No
@@ -6025,6 +6645,7 @@ impl SceneRenderer {
                 }
                 let pipeline = entity
                     .and_then(|entity| particle_shaders.get(&entity))
+                    .or(pack_particles.as_ref())
                     .unwrap_or(&active.particle_pipelines)
                     [usize::from(additive)]
                 .clone();
@@ -6078,6 +6699,7 @@ impl SceneRenderer {
                 batch.blend == crate::runtime::ParticleBlend::Additive;
             let pipeline = particle_shaders
                 .get(&batch.entity)
+                .or(pack_particles.as_ref())
                 .unwrap_or(&active.particle_pipelines)[usize::from(additive)]
             .clone();
             commands
@@ -6143,6 +6765,36 @@ impl SceneRenderer {
                 .map_err(|error| SceneRenderError(error.to_string()))?
                 .end_render_pass(Default::default())
                 .map_err(|error| SceneRenderError(error.to_string()))?;
+            if let Some((hooks, frame_block)) = composite {
+                passes.begin(&mut commands, FramePass::Composite)?;
+                let chain = match &mut self.pack.chain {
+                    Some(chain) => chain,
+                    empty => {
+                        empty.insert(super::composite::CompositeChain::new(
+                            &self.queue,
+                            &self.memory_allocator,
+                            self.hdr.format(),
+                        )?)
+                    }
+                };
+                let draws = chain.record(
+                    &mut commands,
+                    &self.descriptor_allocator,
+                    &self.memory_allocator,
+                    hooks,
+                    &composite_live,
+                    super::composite::CompositeInputs {
+                        hdr: &self.hdr,
+                        depth: &self.depth,
+                        shadow_map: &self.shadow_map,
+                        shadow_sampler: &self.shadow_sampler,
+                        shadow: shadow_upload.as_bytes().clone(),
+                        frame: frame_block.clone(),
+                    },
+                )?;
+                count_work(&recorded, draws as u32, 0, draws);
+                passes.end(&mut commands)?;
+            }
             if let Some(settings) = bloom {
                 passes.begin(&mut commands, FramePass::Bloom)?;
                 let dispatches = self.bloom_chain.record(
@@ -6284,7 +6936,16 @@ impl SceneRenderer {
                             self.depth_pyramid.sampler.clone(),
                         ),
                         WriteDescriptorSet::buffer(2, motion),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(frame_block.clone().map(
+                        |block| {
+                            WriteDescriptorSet::buffer(
+                                super::composite::POST_FRAME_BINDING,
+                                block,
+                            )
+                        },
+                    )),
                     [],
                 )
                 .map_err(|error| SceneRenderError(error.to_string()))?,
@@ -7914,6 +8575,7 @@ impl SceneRenderer {
                 |prepared| {
                     prepared.views == views
                         && prepared.shader == material.shader
+                        && prepared.program == material_program(material)
                 },
             ) {
                 continue;
@@ -7930,6 +8592,7 @@ impl SceneRenderer {
                     set,
                     views,
                     shader: material.shader.clone(),
+                    program: material_program(material),
                 },
             );
         }
@@ -8171,6 +8834,7 @@ impl SceneRenderer {
             .collect::<Vec<_>>();
         screens.sort_unstable();
         let water_waves = water_wave_layout(render_world);
+        let sort_eye = camera_eye_forward(render_world.active_camera).0;
         let unchanged = |prepared: &PreparedRenderInstances| {
             prepared.flashes == render_world.flashes
                 && prepared.water_waves == water_waves
@@ -8181,6 +8845,7 @@ impl SceneRenderer {
                 && prepared.viewmodels == render_world.viewmodels
                 && prepared.lod_signature == lod_signature
                 && prepared.screens == screens
+                && super::draw_order::order_holds(prepared.sort_eye, sort_eye)
                 && prepared.physics_revision
                     == render_world.gpu_physics_revision
                 && prepared.material_revisions.iter().all(
@@ -8323,10 +8988,22 @@ impl SceneRenderer {
                 expanded_sources.push(source);
             }
         }
-        let (order, mut batches, blended_start) =
-            render_batch_order(&renderables, is_blended, |material| {
-                batch_group(assets, &screens, material)
-            });
+        let (order, mut batches, blended_start) = render_batch_order(
+            &renderables,
+            is_blended,
+            |material| batch_group(assets, &screens, material),
+            |renderable| {
+                let local = renderable.bounds.or_else(|| {
+                    let mesh = self.prepared_meshes.get(&renderable.mesh.key());
+                    mesh.and_then(|mesh| mesh.bounds)
+                });
+                let sphere = local.map_or([0.0; 4], bounding_sphere);
+                let center = world_sphere(&renderable.transform.matrix, sphere);
+                (Vector3::from([center[0], center[1], center[2]])
+                    - Vector3::from(sort_eye))
+                .norm()
+            },
+        );
         let sways: HashMap<u32, f32> = render_world
             .foliage_sways()
             .map(|(at, sway)| (at as u32, sway))
@@ -8651,6 +9328,7 @@ impl SceneRenderer {
             renderables_revision: render_world.renderables_revision,
             wetness: render_world.wetness,
             viewmodels: render_world.viewmodels.clone(),
+            sort_eye,
             water_waves,
             layout_revision: render_world.renderables_layout_revision,
             packed,
@@ -8889,6 +9567,43 @@ impl SceneRenderer {
         })
     }
 
+    /// The atlas of `active`'s `textures` images (see
+    /// [`super::shader_pack::texture_atlas`]), built when the pack loads or
+    /// reloads; white without a pack, without images, or when one fails to
+    /// read (the error is printed once).
+    fn pack_textures(
+        &mut self,
+        active: Option<&super::shader_pack::ActiveShaderPack>,
+    ) -> (Arc<ImageView>, Arc<Sampler>) {
+        let Some(pack) = active.map(|active| &active.pack) else {
+            return self.white_texture.clone();
+        };
+        if let Some((built, texture)) = &self.pack_textures {
+            if Arc::ptr_eq(built, pack) {
+                return texture.clone();
+            }
+        }
+        let texture = if pack.textures.is_empty() {
+            Ok(self.white_texture.clone())
+        } else {
+            pack_texture_atlas(pack).and_then(|atlas| {
+                let view = create_texture(
+                    &self.memory_allocator,
+                    &atlas,
+                    0,
+                    &mut self.pending_texture_uploads,
+                )?;
+                Ok((view, texture_sampler(&self.queue, atlas.sampler)?))
+            })
+        };
+        let texture = texture.unwrap_or_else(|error| {
+            eprintln!("shader pack {}: textures: {error}", pack.info.id);
+            self.white_texture.clone()
+        });
+        self.pack_textures = Some((pack.clone(), texture.clone()));
+        texture
+    }
+
     /// Compiler message of the scene's sky shader if it failed to build;
     /// the built-in sky then shows instead.
     #[must_use]
@@ -8907,16 +9622,25 @@ impl SceneRenderer {
         passes: &MainPasses,
         samples: u32,
         sky: &str,
+        clouds: &str,
         fog: &str,
+        cloud_layer: bool,
     ) -> Option<Arc<GraphicsPipeline>> {
         let queue = self.queue.clone();
-        let key = if sky.is_empty() && fog.is_empty() {
+        let key = if sky.is_empty()
+            && clouds.is_empty()
+            && fog.is_empty()
+            && !cloud_layer
+        {
             String::new()
         } else {
-            format!("{sky}\0{fog}")
+            format!("{sky}\0{clouds}\0{fog}\0{cloud_layer}")
         };
         cached_pipeline(&mut self.sky_shader, &key, samples, |_| {
-            let glsl = sky_fragment_glsl(sky, fog)?;
+            let glsl = super::cloud_layer::bound_sky_glsl(
+                &sky_fragment_glsl(sky, clouds, fog)?,
+                cloud_layer,
+            );
             create_sky_pipeline(
                 &queue,
                 passes.render_pass.clone(),
@@ -9469,24 +10193,40 @@ fn material_group(material: Option<&MaterialAsset>) -> MaterialGroup {
 
 /// Sorts objects so equal meshes and material groups can use one instanced
 /// draw. Blended objects go last and are not batched; the returned index is
-/// where they start in the order. A batch names its first material, whose
-/// texture set the whole batch binds.
+/// where they start in the order. Opaque batches of a material group draw
+/// front to back by `distance` from the camera (see `draw_order`). A batch
+/// names its first material, whose texture set the whole batch binds.
 fn render_batch_order(
     renderables: &[crate::runtime::ExtractedRenderable],
     is_blended: impl Fn(Handle<MaterialAsset>) -> bool,
     group_of: impl Fn(Handle<MaterialAsset>) -> MaterialGroup,
+    distance: impl Fn(&crate::runtime::ExtractedRenderable) -> f32,
 ) -> (Vec<usize>, Vec<PreparedRenderBatch>, usize) {
     let blended = renderables
         .iter()
         .map(|renderable| is_blended(renderable.material))
         .collect::<Vec<_>>();
+    let buckets = super::draw_order::distance_buckets(
+        &renderables
+            .iter()
+            .zip(&blended)
+            .map(|(renderable, &blended)| {
+                let key =
+                    (renderable.mesh.key(), group_of(renderable.material));
+                (key, if blended { 0.0 } else { distance(renderable) })
+            })
+            .collect::<Vec<_>>(),
+    );
     let mut order = (0..renderables.len()).collect::<Vec<_>>();
     order.sort_by_key(|index| {
         let renderable = &renderables[*index];
+        let group = group_of(renderable.material);
         (
             blended[*index],
+            (!blended[*index]).then_some(group),
+            buckets[*index],
             renderable.mesh.key(),
-            group_of(renderable.material),
+            group,
             // Blended objects stay one draw each.
             if blended[*index] {
                 renderable.material.key()
@@ -10051,13 +10791,7 @@ fn write_mesh(
         .iter_mut()
         .zip(&mesh.vertices)
     {
-        *slot = SceneVertex {
-            position: vertex.position,
-            normal: vertex.normal,
-            uv: vertex.uv,
-            tangent: vertex.tangent,
-            color: vertex.color,
-        };
+        *slot = SceneVertex::new(vertex);
     }
     indices
         .write()
@@ -10248,6 +10982,91 @@ fn gpu_cull_buffers(
         )
         .map_err(|error| SceneRenderError(error.to_string()))?;
     Ok((list, draw_commands))
+}
+
+/// A 1x1x1 white 3D texture, queued for upload into `pending`.
+/// Set 2 binding of the shader pack's texture atlas in the scene and sky
+/// shaders (`pack_textures` in scene.frag and sky.frag).
+const PACK_TEXTURES_BINDING: u32 = 16;
+
+/// The images of `pack`'s `textures` table stacked into one sRGB atlas, as
+/// [`super::shader_pack::texture_atlas`] lays them out.
+fn pack_texture_atlas(
+    pack: &super::shader_pack::ShaderPack,
+) -> Result<TextureAsset, SceneRenderError> {
+    let sizes: Vec<_> =
+        pack.textures.iter().map(|texture| texture.size).collect();
+    let ([width, height], corners) = super::shader_pack::texture_atlas(&sizes);
+    let mut rgba8 = vec![0u8; width as usize * height as usize * 4];
+    for (texture, [x, y]) in pack.textures.iter().zip(corners) {
+        let image = image::open(&texture.path)
+            .map_err(|error| {
+                SceneRenderError(format!("{}: {error}", texture.path.display()))
+            })?
+            .to_rgba8();
+        if image.dimensions() != (texture.size[0], texture.size[1]) {
+            return Err(SceneRenderError(format!(
+                "{} changed size; reload the pack",
+                texture.path.display()
+            )));
+        }
+        let row = texture.size[0] as usize * 4;
+        for (line, pixels) in image.as_raw().chunks_exact(row).enumerate() {
+            let start = ((y as usize + line) * width as usize + x as usize) * 4;
+            rgba8[start..start + row].copy_from_slice(pixels);
+        }
+    }
+    Ok(TextureAsset {
+        size: [width, height],
+        rgba8,
+        color_space: TextureColorSpace::Srgb,
+        sampler: TextureSampler {
+            mag_filter: TextureFilter::Linear,
+            min_filter: TextureFilter::Linear,
+            mipmap_filter: TextureFilter::Linear,
+            wrap: [TextureWrap::ClampToEdge; 2],
+        },
+    })
+}
+
+fn white_volume(
+    memory_allocator: &Arc<StandardMemoryAllocator>,
+    pending: &mut Vec<PendingTextureUpload>,
+) -> Result<Arc<ImageView>, SceneRenderError> {
+    let error =
+        |error: &dyn std::fmt::Display| SceneRenderError(error.to_string());
+    let staging = Buffer::from_iter(
+        memory_allocator.clone(),
+        BufferCreateInfo {
+            usage: BufferUsage::TRANSFER_SRC,
+            ..Default::default()
+        },
+        AllocationCreateInfo {
+            memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+            ..Default::default()
+        },
+        [255u8; 4],
+    )
+    .map_err(|e| error(&e))?;
+    let image = Image::new(
+        memory_allocator.clone(),
+        ImageCreateInfo {
+            image_type: ImageType::Dim3d,
+            format: Format::R8G8B8A8_UNORM,
+            extent: [1, 1, 1],
+            usage: ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
+            ..Default::default()
+        },
+        AllocationCreateInfo {
+            memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| error(&e))?;
+    let view = ImageView::new_default(image.clone()).map_err(|e| error(&e))?;
+    pending.push((staging, image));
+    Ok(view)
 }
 
 fn create_texture(
@@ -10543,13 +11362,15 @@ fn create_hdr(
             samples: sample_count(samples)?,
             // The single-sample HDR is the tone-mapping input and the source
             // of the scene color copy.
-            // Bloom samples it too.
+            // Bloom samples it too, and shader pack composite passes copy
+            // their result back into it.
             usage: if samples > 1 {
                 ImageUsage::COLOR_ATTACHMENT
             } else {
                 ImageUsage::COLOR_ATTACHMENT
                     | ImageUsage::INPUT_ATTACHMENT
                     | ImageUsage::TRANSFER_SRC
+                    | ImageUsage::TRANSFER_DST
                     | ImageUsage::SAMPLED
             },
             ..Default::default()
@@ -11070,6 +11891,7 @@ fn create_main_passes(
             samples,
             shared.map(|passes| passes.pipeline.layout().clone()),
             None,
+            None,
         )?;
     Ok(MainPasses {
         particle_pipelines: [
@@ -11230,13 +12052,21 @@ fn create_tonemap_pipeline(
     ];
     let layout = match layout {
         Some(layout) => layout,
-        None => PipelineLayout::new(
-            queue.device().clone(),
-            PipelineDescriptorSetLayoutCreateInfo::from_stages(&stages)
-                .into_pipeline_layout_create_info(queue.device().clone())
-                .map_err(|error| SceneRenderError(error.to_string()))?,
-        )
-        .map_err(|error| SceneRenderError(error.to_string()))?,
+        None => {
+            let mut info =
+                PipelineDescriptorSetLayoutCreateInfo::from_stages(&stages);
+            super::composite::add_frame_binding(
+                &mut info,
+                1,
+                super::composite::POST_FRAME_BINDING,
+            );
+            PipelineLayout::new(
+                queue.device().clone(),
+                info.into_pipeline_layout_create_info(queue.device().clone())
+                    .map_err(|error| SceneRenderError(error.to_string()))?,
+            )
+            .map_err(|error| SceneRenderError(error.to_string()))?
+        }
     };
     let subpass = Subpass::from(render_pass, 1)
         .ok_or_else(|| SceneRenderError("tonemap subpass is missing".into()))?;
@@ -11541,8 +12371,10 @@ fn create_pipelines(
     samples: u32,
     layout: Option<Arc<PipelineLayout>>,
     fragment: Option<Arc<vulkano::shader::ShaderModule>>,
+    vertex: Option<Arc<vulkano::shader::ShaderModule>>,
 ) -> Result<[Arc<GraphicsPipeline>; 6], SceneRenderError> {
-    let vertex = vertex_shader::load(queue.device().clone())
+    let vertex = vertex
+        .map_or_else(|| vertex_shader::load(queue.device().clone()), Ok)
         .map_err(|error| SceneRenderError(error.to_string()))?
         .entry_point("main")
         .ok_or_else(|| {
@@ -11573,13 +12405,25 @@ fn create_pipelines(
     };
     let layout = match layout {
         Some(layout) => layout,
-        None => PipelineLayout::new(
-            queue.device().clone(),
-            PipelineDescriptorSetLayoutCreateInfo::from_stages(&stages(0)?)
-                .into_pipeline_layout_create_info(queue.device().clone())
-                .map_err(|error| SceneRenderError(error.to_string()))?,
-        )
-        .map_err(|error| SceneRenderError(error.to_string()))?,
+        None => {
+            let mut info =
+                PipelineDescriptorSetLayoutCreateInfo::from_stages(&stages(0)?);
+            super::composite::add_frame_binding(
+                &mut info,
+                0,
+                super::composite::SCENE_FRAME_BINDING,
+            );
+            super::cloud_layer::add_pack_bindings(
+                &mut info,
+                PACK_TEXTURES_BINDING,
+            );
+            PipelineLayout::new(
+                queue.device().clone(),
+                info.into_pipeline_layout_create_info(queue.device().clone())
+                    .map_err(|error| SceneRenderError(error.to_string()))?,
+            )
+            .map_err(|error| SceneRenderError(error.to_string()))?
+        }
     };
     let subpass = Subpass::from(render_pass, 0)
         .ok_or_else(|| SceneRenderError("scene subpass is missing".into()))?;
@@ -11702,15 +12546,22 @@ fn cached_pipeline(
         .and_then(|(_, _, result)| result.as_ref().ok().cloned())
 }
 
-/// Pipelines per surface shader, fog shader and sample count.
-type SurfacePipelines =
-    HashMap<(String, String, u32), Result<[Arc<GraphicsPipeline>; 6], String>>;
+/// Pipelines per surface shader, shader pack program (`revision:program`,
+/// empty without pack hooks), fog shader (a pack's as `revision:fog`) and
+/// sample count.
+type SurfacePipelines = HashMap<
+    (String, String, String, u32),
+    Result<[Arc<GraphicsPipeline>; 6], String>,
+>;
 
 /// Opaque, blended and overlay pipelines, then their double-sided twins
 /// (the blended one draws back faces only), per material key for materials
 /// with a working surface shader, built for `passes` at `samples`. With
 /// `fog`, the scene's fog shader, every material gets them, running that
-/// fog. Shaders no prepared material uses any more leave the cache.
+/// fog. `pack` adds the active shader pack's hooks of each material's
+/// program, and its fog when the scene has none; a material's own shader
+/// wins over the pack's fragment hook. Shaders no prepared material uses
+/// any more leave the cache.
 fn surface_pipelines(
     cache: &mut SurfacePipelines,
     queue: &Arc<Queue>,
@@ -11718,21 +12569,61 @@ fn surface_pipelines(
     samples: u32,
     materials: &HashMap<u64, PreparedMaterial>,
     fog: &str,
+    pack: Option<&super::composite::PackHooks>,
 ) -> HashMap<u64, [Arc<GraphicsPipeline>; 6]> {
-    cache.retain(|(source, cached_fog, _), _| {
-        cached_fog == fog
-            && materials
-                .values()
-                .any(|material| material.shader == *source)
-    });
-    materials
+    let (fog, fog_key) = match pack {
+        Some(pack) if fog.is_empty() && !pack.fog.is_empty() => {
+            (pack.fog.as_str(), format!("{}:fog", pack.revision))
+        }
+        _ => (fog, fog.to_owned()),
+    };
+    // Each material's fragment and vertex hook sources and cache key.
+    let wanted: Vec<_> = materials
         .iter()
-        .filter(|(_, material)| !material.shader.is_empty() || !fog.is_empty())
         .filter_map(|(&key, material)| {
+            let hooks = pack.and_then(|pack| {
+                Some((pack.revision, pack.program(material.program)?))
+            });
+            let vertex = hooks.map_or("", |(_, hooks)| hooks.vertex.as_str());
+            let fragment = match hooks {
+                Some((_, hooks)) if material.shader.is_empty() => {
+                    hooks.fragment.as_str()
+                }
+                _ => material.shader.as_str(),
+            };
+            if fragment.is_empty() && vertex.is_empty() && fog.is_empty() {
+                return None;
+            }
+            let tag = hooks.map_or_else(String::new, |(revision, _)| {
+                format!("{revision}:{}", material.program)
+            });
+            Some((
+                key,
+                fragment,
+                vertex,
+                (material.shader.clone(), tag, fog_key.clone(), samples),
+            ))
+        })
+        .collect();
+    cache.retain(|cached, _| {
+        wanted.iter().any(|(.., key)| {
+            key.0 == cached.0 && key.1 == cached.1 && key.2 == cached.2
+        })
+    });
+    wanted
+        .into_iter()
+        .filter_map(|(key, fragment, vertex, cache_key)| {
             cache
-                .entry((material.shader.clone(), fog.to_owned(), samples))
+                .entry(cache_key)
                 .or_insert_with(|| {
-                    let result = surface_fragment_glsl(&material.shader, fog)
+                    let vertex = (!vertex.is_empty())
+                        .then(|| {
+                            vertex_glsl(vertex, false).and_then(|glsl| {
+                                compile_glsl(queue.device(), "vertex", &glsl)
+                            })
+                        })
+                        .transpose();
+                    let result = surface_fragment_glsl(fragment, fog)
                         .and_then(|glsl| {
                             compile_glsl(queue.device(), "fragment", &glsl)
                         })
@@ -11743,6 +12634,7 @@ fn surface_pipelines(
                                 samples,
                                 Some(passes.pipeline.layout().clone()),
                                 Some(module),
+                                vertex?,
                             )
                             .map_err(|error| error.0)
                         });
@@ -11866,22 +12758,64 @@ fn create_shadow_pass(
         },
     )
     .map_err(|error| SceneRenderError(error.to_string()))?;
-    let vertex = shadow_vertex_shader::load(device.clone())
+    let pipelines = create_shadow_pipelines(
+        &device,
+        &render_pass,
+        main_pipeline.layout(),
+        None,
+        false,
+    )?;
+    Ok((pipelines, framebuffer, shadow_map, sampler))
+}
+
+/// The shadow pipeline and its double-sided twin in `render_pass` with
+/// `layout`, running `vertex` (a shader pack's shadow vertex shader) or the
+/// built-in shadow vertex shader. `masked` adds the alpha-tested fragment
+/// stage; `vertex` must then be built with RUSTING_SHADOW_MASK.
+fn create_shadow_pipelines(
+    device: &Arc<Device>,
+    render_pass: &Arc<RenderPass>,
+    layout: &Arc<PipelineLayout>,
+    vertex: Option<Arc<vulkano::shader::ShaderModule>>,
+    masked: bool,
+) -> Result<[Arc<GraphicsPipeline>; 2], SceneRenderError> {
+    let vertex = vertex
+        .map_or_else(
+            || {
+                if masked {
+                    masked_shadow_vertex_shader::load(device.clone())
+                } else {
+                    shadow_vertex_shader::load(device.clone())
+                }
+            },
+            Ok,
+        )
         .map_err(|error| SceneRenderError(error.to_string()))?
         .entry_point("main")
         .ok_or_else(|| {
             SceneRenderError("shadow vertex entry point is missing".into())
         })?;
-    let subpass = Subpass::from(render_pass, 0)
+    let mut stages = vec![PipelineShaderStageCreateInfo::new(vertex.clone())];
+    if masked {
+        stages.push(PipelineShaderStageCreateInfo::new(
+            shadow_fragment_shader::load(device.clone())
+                .map_err(|error| SceneRenderError(error.to_string()))?
+                .entry_point("main")
+                .ok_or_else(|| {
+                    SceneRenderError(
+                        "shadow fragment entry point is missing".into(),
+                    )
+                })?,
+        ));
+    }
+    let subpass = Subpass::from(render_pass.clone(), 0)
         .ok_or_else(|| SceneRenderError("shadow subpass is missing".into()))?;
     let create = |cull_mode: CullMode| {
         GraphicsPipeline::new(
             device.clone(),
             None,
             GraphicsPipelineCreateInfo {
-                stages: [PipelineShaderStageCreateInfo::new(vertex.clone())]
-                    .into_iter()
-                    .collect(),
+                stages: stages.iter().cloned().collect(),
                 vertex_input_state: Some(
                     SceneVertex::per_vertex()
                         .definition(&vertex)
@@ -11912,19 +12846,37 @@ fn create_shadow_pass(
                 subpass: Some(PipelineSubpassType::BeginRenderPass(
                     subpass.clone(),
                 )),
-                ..GraphicsPipelineCreateInfo::layout(
-                    main_pipeline.layout().clone(),
-                )
+                ..GraphicsPipelineCreateInfo::layout(layout.clone())
             },
         )
         .map_err(|error| SceneRenderError(error.to_string()))
     };
-    Ok((
-        [create(CullMode::Back)?, create(CullMode::None)?],
-        framebuffer,
-        shadow_map,
-        sampler,
-    ))
+    Ok([create(CullMode::Back)?, create(CullMode::None)?])
+}
+
+/// Binds `set` as the shadow pass's material set unless it already is.
+fn bind_shadow_set<'a>(
+    commands: &mut AutoCommandBufferBuilder<PrimaryAutoCommandBuffer>,
+    layout: &Arc<PipelineLayout>,
+    bound: &mut Option<&'a Arc<DescriptorSet>>,
+    set: Option<&'a Arc<DescriptorSet>>,
+) -> Result<(), SceneRenderError> {
+    let Some(set) = set else {
+        return Ok(());
+    };
+    if bound.is_some_and(|bound| Arc::ptr_eq(bound, set)) {
+        return Ok(());
+    }
+    commands
+        .bind_descriptor_sets(
+            PipelineBindPoint::Graphics,
+            layout.clone(),
+            1,
+            set.clone(),
+        )
+        .map_err(|error| SceneRenderError(error.to_string()))?;
+    *bound = Some(set);
+    Ok(())
 }
 
 /// Creates a `size`-texel square shadow map and its framebuffer.
@@ -12421,37 +13373,12 @@ fn compile_condition_shader(
 
 /// Compiles GLSL for `stage` ("compute", "fragment") with the system
 /// `glslc`, or the compiler `RUSTING_GLSLC` names. Errors are its messages.
-fn compile_glsl(
+pub(super) fn compile_glsl(
     device: &Arc<Device>,
     stage: &str,
     glsl: &str,
 ) -> Result<Arc<vulkano::shader::ShaderModule>, String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let compiler =
-        std::env::var_os("RUSTING_GLSLC").unwrap_or_else(|| "glslc".into());
-    let mut child = Command::new(&compiler)
-        .args([&format!("-fshader-stage={stage}"), "-o", "-", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("cannot run {compiler:?}: {error}"))?;
-    // glslc reads all input before writing, so this cannot deadlock.
-    child
-        .stdin
-        .take()
-        .expect("stdin is piped")
-        .write_all(glsl.as_bytes())
-        .map_err(|error| error.to_string())?;
-    let output = child
-        .wait_with_output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-    }
-    let words = vulkano::shader::spirv::bytes_to_words(&output.stdout)
-        .map_err(|error| error.to_string())?;
+    let words = super::composite::spirv(stage, glsl)?;
     // Safety: the SPIR-V comes straight from glslc, which only emits valid
     // modules, and vulkano validates entry points and layouts when the
     // pipeline is built.
@@ -12484,7 +13411,10 @@ fn fog_hook(source: &str) -> Hook<'_> {
 /// The scene fragment shader with `source`, a material's
 /// `#rusting surface 1` shader, as its `surface` hook and `fog`, the
 /// scene's fog shader, as its `fog` hook; either may be empty.
-fn surface_fragment_glsl(source: &str, fog: &str) -> Result<String, String> {
+pub(super) fn surface_fragment_glsl(
+    source: &str,
+    fog: &str,
+) -> Result<String, String> {
     hooked_glsl(
         include_str!("../shaders/fragment/scene.frag"),
         &[
@@ -12500,7 +13430,7 @@ fn surface_fragment_glsl(source: &str, fog: &str) -> Result<String, String> {
 
 /// The tone-map fragment shader with `source`, a `#rusting post 1`
 /// shader, as its `post` hook.
-fn post_fragment_glsl(source: &str) -> Result<String, String> {
+pub(super) fn post_fragment_glsl(source: &str) -> Result<String, String> {
     hooked_glsl(
         include_str!("../shaders/fragment/tonemap.frag"),
         &[(
@@ -12512,9 +13442,14 @@ fn post_fragment_glsl(source: &str) -> Result<String, String> {
 }
 
 /// The sky fragment shader with `source`, a `#rusting sky 1` shader, as
-/// its `sky` hook and `fog`, the scene's fog shader, as its `fog` hook;
-/// either may be empty.
-fn sky_fragment_glsl(source: &str, fog: &str) -> Result<String, String> {
+/// its `sky` hook, `clouds`, a `#rusting clouds 1` shader, as its `clouds`
+/// hook and `fog`, the scene's fog shader, as its `fog` hook; any may be
+/// empty.
+pub(super) fn sky_fragment_glsl(
+    source: &str,
+    clouds: &str,
+    fog: &str,
+) -> Result<String, String> {
     hooked_glsl(
         include_str!("../shaders/fragment/sky.frag"),
         &[
@@ -12526,14 +13461,93 @@ fn sky_fragment_glsl(source: &str, fog: &str) -> Result<String, String> {
                     include_str!("../shaders/sky_shader.glsl"),
                 ),
             ),
+            (
+                "clouds",
+                clouds,
+                (
+                    "clouds_shader.glsl",
+                    include_str!("../shaders/clouds_shader.glsl"),
+                ),
+            ),
             fog_hook(fog),
         ],
     )
 }
 
+/// The scene vertex shader, or the shadow one with `shadow`, with
+/// `source`, a `#rusting vertex 1` shader, as its `vertex` hook.
+pub(super) fn vertex_glsl(
+    source: &str,
+    shadow: bool,
+) -> Result<String, String> {
+    let shapes = include_str!("../shaders/physics_shapes.glsl").replacen(
+        "#include <sim_math.glsl>",
+        include_str!("../shaders/sim_math.glsl"),
+        1,
+    );
+    // The shadow shader reads the whole vertex only for a hook.
+    let inputs = if source.is_empty() {
+        ""
+    } else {
+        "#define RUSTING_VERTEX_INPUTS\n"
+    };
+    let vertex = if shadow {
+        include_str!("../shaders/vertex/shadow.vert")
+    } else {
+        include_str!("../shaders/vertex/scene.vert")
+    }
+    .replacen("#version 450\n", &format!("#version 450\n{inputs}"), 1)
+    .replacen("#include <physics_shapes.glsl>", &shapes, 1)
+    .replacen(
+        "#include <physics_fields.glsl>",
+        include_str!("../shaders/physics_fields.glsl"),
+        1,
+    );
+    hooked_glsl(
+        &vertex,
+        &[(
+            "vertex",
+            source,
+            (
+                "vertex_hook.glsl",
+                include_str!("../shaders/vertex_hook.glsl"),
+            ),
+        )],
+    )
+}
+
+/// `vertex_glsl(source, true)` for alpha-tested (Mask) casters.
+fn masked_shadow_glsl(source: &str) -> Result<String, String> {
+    vertex_glsl(source, true).map(|glsl| {
+        glsl.replacen(
+            "#version 450\n",
+            "#version 450\n#define RUSTING_SHADOW_MASK 1\n",
+            1,
+        )
+    })
+}
+
+/// The composite fragment shader with `source`, a `#rusting composite 1`
+/// shader, as its `composite` hook.
+pub(super) fn composite_glsl(source: &str) -> Result<String, String> {
+    let frag = include_str!("../shaders/fragment/composite.frag").replacen(
+        "#include \"frame.glsl\"",
+        include_str!("../shaders/frame.glsl"),
+        1,
+    );
+    hooked_glsl(
+        &frag,
+        &[(
+            "composite",
+            source,
+            ("composite.glsl", include_str!("../shaders/composite.glsl")),
+        )],
+    )
+}
+
 /// The particle fragment shader with `source`, a `#rusting particle 1`
 /// shader, as its `particle` hook.
-fn particle_fragment_glsl(source: &str) -> Result<String, String> {
+pub(super) fn particle_fragment_glsl(source: &str) -> Result<String, String> {
     hooked_glsl(
         include_str!("../shaders/fragment/particle.frag"),
         &[(
@@ -12550,14 +13564,21 @@ fn particle_fragment_glsl(source: &str) -> Result<String, String> {
 /// A hook of an engine shader: its kind, the user's `#rusting {kind} 1`
 /// source (empty keeps the built-in default), and the hook's file name and
 /// text.
-type Hook<'a> = (&'a str, &'a str, (&'a str, &'a str));
+pub(super) type Hook<'a> = (&'a str, &'a str, (&'a str, &'a str));
 
 /// `frag` with its includes inlined and the include of each hook's file
 /// replaced by that file's text and the body of the hook's source.
-fn hooked_glsl(frag: &str, hooks: &[Hook<'_>]) -> Result<String, String> {
+pub(super) fn hooked_glsl(
+    frag: &str,
+    hooks: &[Hook<'_>],
+) -> Result<String, String> {
     let mut glsl = frag.to_owned();
     for (file, text) in [
         ("fog.glsl", include_str!("../shaders/fog.glsl")),
+        (
+            "sky_access.glsl",
+            include_str!("../shaders/sky_access.glsl"),
+        ),
         ("sky.glsl", include_str!("../shaders/sky.glsl")),
     ] {
         glsl = glsl.replacen(&format!("#include \"{file}\""), text, 1);
@@ -13273,176 +14294,7 @@ mod vertex_shader {
     vulkano_shaders::shader! {
                             ty: "vertex",
                             include: ["src/shaders"],
-                            src: r"
-#version 450
-layout(location = 0) in vec3 position;
-layout(location = 1) in vec3 normal;
-layout(location = 2) in vec2 uv;
-layout(location = 3) in vec4 tangent;
-layout(location = 5) in vec4 color;
-layout(location = 0) out vec3 v_normal;
-layout(push_constant) uniform Camera {
-    mat4 view_projection;
-    vec4 eye;
-    vec4 ambient;
-    vec4 ground_ambient;
-    uvec4 light_info;
-} camera;
-struct PhysicsState {
-    mat4 model;
-    vec4 velocity;
-    vec4 angular_velocity;
-    vec4 properties;
-    vec4 custom_values;
-    uvec4 metadata;
-};
-layout(set = 0, binding = 0) readonly buffer PhysicsStates {
-    PhysicsState data[];
-} physics_states;
-struct RenderInstance {
-    mat4 model;
-    mat3x4 normal;
-    vec4 color;
-    vec4 emissive;
-    vec4 surface;
-    uvec4 physics;
-    vec4 transmission;
-    vec4 uv_transform;
-    vec4 splat_scale;
-    vec4 water;
-};
-layout(set = 0, binding = 1) readonly buffer RenderInstances {
-    RenderInstance data[];
-} render_instances;
-layout(location = 1) out vec4 v_color;
-layout(location = 2) out vec3 v_world_position;
-layout(location = 3) flat out uvec3 v_alpha;
-layout(location = 4) out vec2 v_uv;
-layout(location = 5) out vec4 v_tangent;
-layout(location = 6) flat out vec4 v_emissive;
-layout(location = 7) flat out vec4 v_surface;
-layout(location = 8) flat out vec4 v_transmission;
-layout(location = 9) flat out vec4 v_splat_scale;
-layout(location = 10) flat out vec3 v_tint;
-layout(location = 11) flat out vec4 v_water;
-layout(location = 12) out float v_crest;
-// Index into render_instances from the per-frame visible list.
-layout(location = 4) in uint instance_index;
-// Wind sway: `Foliage` copies and swaying materials carry their lean per
-// unit of wind in normal[0].w, a gust frequency in normal[1].w and a bend
-// height in normal[2].w, and bend by the force fields at their base, as
-// `lean_matrix` on the CPU did.
-#define NO_BODY_SHAPES
-#include <physics_shapes.glsl>
-#include <physics_fields.glsl>
-vec2 foliage_lean(float sway, float frequency, vec3 base, float seconds) {
-    if (sway <= 0.0) return vec2(0.0);
-    vec3 push = field_push(base, 0.001, uint(force_fields.data.length()), seconds);
-    vec2 lean = push.xz * sway;
-    if (frequency > 0.0) {
-        // Gusts, phased by position so neighbours do not move together.
-        float phase = dot(base.xz, vec2(0.37, 0.61));
-        lean *= 1.0 + 0.5 * sin(6.2831853 * frequency * seconds + phase);
-    }
-    // Past 45 degrees a copy would stretch more than it leans.
-    float size = length(lean);
-    return size > 1.0 ? lean / size : lean;
-}
-// Sideways reach per unit of lean at `y` above the base, and its slope.
-// With a bend height the base stays rooted: y^2 / 2h curves up to slope 1
-// at h, then runs straight. Without one the whole mesh shears.
-vec2 sway_bend(float y, float height) {
-    if (height <= 0.0) return vec2(y, 1.0);
-    if (y <= 0.0) return vec2(0.0);
-    return y < height ? vec2(y * y / (2.0 * height), y / height) : vec2(y - 0.5 * height, 1.0);
-}
-// Gerstner waves of water surfaces (`physics.w` bit 3), two vec4s each:
-// direction xz, wavenumber, height; then steepness and travelled phase.
-// The instance's normal[0].w is its crest foam, normal[1].w its first wave
-// and normal[2].w the count.
-layout(set = 0, binding = 16) readonly buffer WaterWaves { vec4 data[]; } water_waves;
-// Moves a flat grid point to its spot on the waves; returns the normal.
-// `pinch` is how far the sideways sway squeezes the surface: one minus the
-// determinant of its Jacobian, 1 where a crest folds to a point.
-vec3 water_wave(inout vec3 point, uint first, uint count, out float pinch) {
-    vec2 start = point.xz;
-    vec2 tilt = vec2(0.0);
-    float up = 1.0;
-    // xx, zz and xz of the Jacobian's shrink, steepness * sin * D D^T.
-    vec3 squeeze = vec3(0.0);
-    for (uint index = first; index < first + count; index++) {
-        vec4 shape = water_waves.data[2u * index];
-        vec4 motion = water_waves.data[2u * index + 1u];
-        float phase = shape.z * dot(shape.xy, start) - motion.y;
-        float s = sin(phase);
-        float c = cos(phase);
-        point.y += shape.w * s;
-        point.xz += motion.x / shape.z * shape.xy * c;
-        tilt += shape.z * shape.w * shape.xy * c;
-        up -= motion.x * s;
-        squeeze += motion.x * s * shape.xyx * shape.xyy;
-    }
-    pinch = 1.0 - ((1.0 - squeeze.x) * (1.0 - squeeze.y) - squeeze.z * squeeze.z);
-    return normalize(vec3(-tilt.x, max(up, 1e-3), -tilt.y));
-}
-void main() {
-    RenderInstance instance = render_instances.data[instance_index];
-    mat4 model = instance.physics.x == 0xffffffffu
-        ? instance.model
-        : physics_states.data[instance.physics.x].model;
-    vec4 world_position = model * vec4(position, 1.0);
-    bool waves = (instance.physics.w & 8u) != 0u;
-    vec3 wave_normal = vec3(0.0, 1.0, 0.0);
-    float pinch = 0.0;
-    if (waves) {
-        wave_normal = water_wave(world_position.xyz, uint(instance.normal[1].w), uint(instance.normal[2].w), pinch);
-    }
-    v_crest = waves ? clamp(instance.normal[0].w * pinch, 0.0, 1.0) : 0.0;
-    vec2 lean = waves ? vec2(0.0) : foliage_lean(instance.normal[0].w, instance.normal[1].w, model[3].xyz, camera.ambient.w);
-    vec2 bend = sway_bend(world_position.y - model[3].y, instance.normal[2].w);
-    world_position.xz += lean * bend.x;
-    // Normals and tangents follow the local shear, the lean times the slope.
-    lean *= bend.y;
-    gl_Position = camera.view_projection * world_position;
-    // Viewmodel meshes take their own field of view and squash toward the
-    // near plane, so they draw over the world without a depth clear.
-    if ((instance.physics.w & 4u) != 0u) {
-        gl_Position.xy *= camera.ground_ambient.w;
-        gl_Position.z *= 0.05;
-    }
-    mat3 normal_matrix;
-    if (instance.physics.x == 0xffffffffu) {
-        normal_matrix = mat3(instance.normal);
-    } else {
-        // GPU bodies are rotation times scale with no shear, so dividing
-        // each column by its squared length gives the inverse-transpose.
-        mat3 linear = mat3(model);
-        normal_matrix = mat3(
-            linear[0] / dot(linear[0], linear[0]),
-            linear[1] / dot(linear[1], linear[1]),
-            linear[2] / dot(linear[2], linear[2]));
-    }
-    v_normal = waves ? wave_normal : normal_matrix * normal;
-    // The lean is a shear; normals take its inverse transpose.
-    v_normal.y -= lean.x * v_normal.x + lean.y * v_normal.z;
-    // Terrain vertex colors are splat weights, normalized per pixel: the
-    // material color tints the blended layers instead of the weights.
-    bool splat = abs(instance.transmission.w - 1.0) < 0.5;
-    v_color = splat ? color : instance.color * color;
-    v_tint = splat ? instance.color.rgb : vec3(1.0);
-    v_world_position = world_position.xyz;
-    v_alpha = instance.physics.yzw;
-    v_uv = uv * instance.uv_transform.xy + instance.uv_transform.zw;
-    // Tangents follow the surface, so they take the model's linear part.
-    v_tangent = vec4(mat3(model) * tangent.xyz, tangent.w);
-    v_tangent.xz += lean * v_tangent.y;
-    v_emissive = instance.emissive;
-    v_surface = instance.surface;
-    v_transmission = instance.transmission;
-    v_splat_scale = instance.splat_scale;
-    v_water = instance.water;
-}
-"
+                            path: "src/shaders/vertex/scene.vert"
                         }
 }
 
@@ -13460,87 +14312,27 @@ mod shadow_vertex_shader {
     vulkano_shaders::shader! {
                             ty: "vertex",
                             include: ["src/shaders"],
-                            src: r"
-#version 450
-layout(location = 0) in vec3 position;
-layout(push_constant) uniform Camera {
-    mat4 view_projection;
-    vec4 eye;
-    vec4 ambient;
-    vec4 ground_ambient;
-    uvec4 light_info;
-} camera;
-struct PhysicsState {
-    mat4 model;
-    vec4 velocity;
-    vec4 angular_velocity;
-    vec4 properties;
-    vec4 custom_values;
-    uvec4 metadata;
-};
-layout(set = 0, binding = 0) readonly buffer PhysicsStates {
-    PhysicsState data[];
-} physics_states;
-struct RenderInstance {
-    mat4 model;
-    mat3x4 normal;
-    vec4 color;
-    vec4 emissive;
-    vec4 surface;
-    uvec4 physics;
-    vec4 transmission;
-    vec4 uv_transform;
-    vec4 splat_scale;
-    vec4 water;
-};
-layout(set = 0, binding = 1) readonly buffer RenderInstances {
-    RenderInstance data[];
-} render_instances;
-// Wind sway: `Foliage` copies and swaying materials carry their lean per
-// unit of wind in normal[0].w, a gust frequency in normal[1].w and a bend
-// height in normal[2].w, and bend by the force fields at their base, as
-// `lean_matrix` on the CPU did.
-#define NO_BODY_SHAPES
-#include <physics_shapes.glsl>
-#include <physics_fields.glsl>
-vec2 foliage_lean(float sway, float frequency, vec3 base, float seconds) {
-    if (sway <= 0.0) return vec2(0.0);
-    vec3 push = field_push(base, 0.001, uint(force_fields.data.length()), seconds);
-    vec2 lean = push.xz * sway;
-    if (frequency > 0.0) {
-        // Gusts, phased by position so neighbours do not move together.
-        float phase = dot(base.xz, vec2(0.37, 0.61));
-        lean *= 1.0 + 0.5 * sin(6.2831853 * frequency * seconds + phase);
-    }
-    // Past 45 degrees a copy would stretch more than it leans.
-    float size = length(lean);
-    return size > 1.0 ? lean / size : lean;
-}
-// Sideways reach per unit of lean at `y` above the base, and its slope.
-// With a bend height the base stays rooted: y^2 / 2h curves up to slope 1
-// at h, then runs straight. Without one the whole mesh shears.
-vec2 sway_bend(float y, float height) {
-    if (height <= 0.0) return vec2(y, 1.0);
-    if (y <= 0.0) return vec2(0.0);
-    return y < height ? vec2(y * y / (2.0 * height), y / height) : vec2(y - 0.5 * height, 1.0);
-}
-void main() {
-    RenderInstance instance = render_instances.data[gl_InstanceIndex];
-    if ((instance.physics.w & 1u) == 0u) {
-        // Every vertex at one point: a zero-area triangle draws nothing.
-        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-        return;
-    }
-    mat4 model = instance.physics.x == 0xffffffffu
-        ? instance.model
-        : physics_states.data[instance.physics.x].model;
-    vec4 world_position = model * vec4(position, 1.0);
-    vec2 lean = foliage_lean(instance.normal[0].w, instance.normal[1].w, model[3].xyz, camera.ambient.w);
-    world_position.xz += lean * sway_bend(world_position.y - model[3].y, instance.normal[2].w).x;
-    gl_Position = camera.view_projection * world_position;
-}
-"
+                            path: "src/shaders/vertex/shadow.vert"
                         }
+}
+
+/// The shadow vertex shader for alpha-tested (Mask) casters.
+#[rustfmt::skip]
+mod masked_shadow_vertex_shader {
+    vulkano_shaders::shader! {
+        ty: "vertex",
+        include: ["src/shaders"],
+        path: "src/shaders/vertex/shadow.vert",
+        define: [("RUSTING_SHADOW_MASK", "1")]
+    }
+}
+
+#[rustfmt::skip]
+mod shadow_fragment_shader {
+    vulkano_shaders::shader! {
+        ty: "fragment",
+        path: "src/shaders/fragment/shadow.frag"
+    }
 }
 
 #[rustfmt::skip]
@@ -13804,7 +14596,7 @@ void main() {
 }
 
 #[rustfmt::skip]
-mod tonemap_vertex_shader {
+pub(super) mod tonemap_vertex_shader {
     vulkano_shaders::shader! {
         ty: "vertex",
         src: r"
@@ -14269,6 +15061,25 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn scene_vertices_are_64_bytes_with_half_float_colors() {
+        assert_eq!(size_of::<SceneVertex>(), 64);
+        assert_eq!(MESH_PAGE_ALIGN % 64, 0);
+        for (value, bits) in [
+            (0.0, 0x0000),
+            (1.0, 0x3c00),
+            (-2.0, 0xc000),
+            (0.5, 0x3800),
+            (65504.0, 0x7bff),
+            (1e6, 0x7c00),
+            (5.960_464_5e-8, 0x0001),
+            (1.0 + 1.0 / 2048.0, 0x3c00),
+            (1.0 + 3.0 / 2048.0, 0x3c02),
+        ] {
+            assert_eq!(f16_bits(value), bits, "{value}");
+        }
+    }
+
     fn perspective(aspect: f32, near: f32, far: f32) -> Matrix4<f32> {
         vulkan_clip_correction()
             * Perspective3::new(aspect, std::f32::consts::FRAC_PI_3, near, far)
@@ -14638,6 +15449,7 @@ mod tests {
                     false,
                 )
             },
+            |_| 0.0,
         );
 
         assert_eq!(order.len(), 10_000);
@@ -14690,6 +15502,7 @@ mod tests {
             &renderables,
             |_| false,
             |material| material_group(assets.materials.get(material)),
+            |_| 0.0,
         );
 
         let counts = batches.iter().map(|b| b.instance_count);
@@ -14737,6 +15550,7 @@ mod tests {
                     false,
                 )
             },
+            |_| 0.0,
         );
 
         assert_eq!(blended_start, 2);
@@ -16176,6 +16990,14 @@ mod tests {
         assert_eq!(extent_under(&mut scene, 0), ([8, 8, 1], 4));
         assert_eq!(extent_under(&mut scene, 4), ([4, 4, 1], 3));
         assert_eq!(extent_under(&mut scene, 16), ([8, 8, 1], 4));
+    }
+
+    #[test]
+    fn shadow_reach_overrides_distance_and_cascades() {
+        let medium = (2048, 50.0, 3);
+        assert_eq!(shadow_reach(medium, 0.0, 0), medium);
+        assert_eq!(shadow_reach(medium, 112.0, 4), (2048, 112.0, 4));
+        assert_eq!(shadow_reach(medium, 0.0, 9), (2048, 50.0, SHADOW_CASCADES));
     }
 
     #[test]
@@ -26391,7 +27213,7 @@ mod tests {
         assert!(error.contains("post"), "{error}");
         let sky = "void sky(SkyInput i, inout vec3 color) {}";
         let glsl =
-            super::sky_fragment_glsl(&format!("#rusting sky 1\n{sky}"), "")
+            super::sky_fragment_glsl(&format!("#rusting sky 1\n{sky}"), "", "")
                 .unwrap();
         assert!(
             glsl.contains("#define RUSTING_CUSTOM_SKY") && glsl.contains(sky)
@@ -26412,13 +27234,14 @@ mod tests {
         let fog_source = format!("#rusting fog 1\n{fog}");
         for glsl in [
             super::surface_fragment_glsl("", &fog_source).unwrap(),
-            super::sky_fragment_glsl("", &fog_source).unwrap(),
+            super::sky_fragment_glsl("", "", &fog_source).unwrap(),
         ] {
             assert!(glsl.contains("#define RUSTING_CUSTOM_FOG"));
             assert!(!glsl.contains("#define RUSTING_CUSTOM_SURFACE"));
             assert!(glsl.contains(fog) && !glsl.contains("#include"));
         }
-        let error = super::sky_fragment_glsl("", "#rusting sky 1").unwrap_err();
+        let error =
+            super::sky_fragment_glsl("", "", "#rusting sky 1").unwrap_err();
         assert!(error.contains("fog"), "{error}");
     }
 

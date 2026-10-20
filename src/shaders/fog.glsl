@@ -139,8 +139,9 @@ vec3 fog_inscatter(vec3 direction, float sunlit) {
 #include "fog_shader.glsl"
 
 // Fog between the camera and `position`: in-scattered light in rgb, the
-// share of the surface that still shows through in a.
-vec4 fog_at(vec3 position) {
+// share of the surface that still shows through in a. `surface_color` is
+// the vertex color there, which a fog shader may read.
+vec4 fog_at(vec3 position, vec4 surface_color) {
     vec4 haze = vec4(0.0, 0.0, 0.0, 1.0);
     bool off = shadow.fog.w <= 0.0 && shadow.fog_shafts.y < 0.5;
 #ifndef RUSTING_CUSTOM_FOG
@@ -164,8 +165,13 @@ vec4 fog_at(vec3 position) {
             transmittance
         ));
     }
-    fog(FogInput(start, direction, distance, false, camera.ambient.w), haze);
+    fog(FogInput(start, direction, distance, false, camera.ambient.w,
+        surface_color), haze);
     return haze;
+}
+
+vec4 fog_at(vec3 position) {
+    return fog_at(position, vec4(1.0));
 }
 
 // Fog in front of the background at `ndc`, which lies infinitely far away,
@@ -190,6 +196,7 @@ vec4 fog_sky(vec2 ndc) {
             transmittance
         ));
     }
-    fog(FogInput(start, direction, 1e4, true, camera.ambient.w), haze);
+    fog(FogInput(start, direction, 1e4, true, camera.ambient.w, vec4(1.0)),
+        haze);
     return haze;
 }

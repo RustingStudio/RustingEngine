@@ -14,7 +14,12 @@ struct FogInput {
     bool background;
     // Seconds since the game started.
     float time;
+    // Vertex color of the surface the ray ends on (baked light, for one);
+    // 1 for the background and for surfaces drawn without one.
+    vec4 surface_color;
 };
+// FogInput.surface_color exists.
+#define RUSTING_FOG_SURFACE_COLOR 1
 #ifndef RUSTING_CUSTOM_FOG
 void fog(FogInput i, inout vec4 haze) {}
 #endif

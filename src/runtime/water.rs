@@ -366,6 +366,7 @@ fn build_mesh(water: &WaterBody, center: [f32; 3]) -> MeshAsset {
             let x = center[0] + reach(i, nx) * water.size[0] / 2.0;
             let z = center[2] + reach(j, nz) * water.size[1] / 2.0;
             vertices.push(MeshVertex {
+                data: 0,
                 position: [x, center[1], z],
                 normal: [0.0, 1.0, 0.0],
                 uv: [i as f32 / nx as f32, j as f32 / nz as f32],

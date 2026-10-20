@@ -6,6 +6,9 @@
 // tests compile them unchanged.
 extern crate self as rusting_engine;
 
+/// This engine's version, for a game's about box or bug report.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod annotate;
 pub mod art_direction;
 pub mod asset_import;
@@ -54,11 +57,11 @@ pub mod texgen;
 pub mod text_texture;
 
 pub use assets::{
-    generate_tangents, spawn_gltf_nodes, spawn_gltf_nodes_in_world, AlphaMode,
-    AssetPlugin, AssetServer, DataAsset, Handle, ImportedGltfLight,
-    ImportedGltfNode, ImportedGltfPrimitive, MaterialAsset, MaterialModel,
-    MaterialSway, MeshAsset, MeshVertex, PrimitiveShape, SceneAsset,
-    TextureAsset, TextureColorSpace, TextureFilter, TextureSampler,
+    generate_tangents, spawn_gltf_nodes, spawn_gltf_nodes_in_world,
+    vertex_data, AlphaMode, AssetPlugin, AssetServer, DataAsset, Handle,
+    ImportedGltfLight, ImportedGltfNode, ImportedGltfPrimitive, MaterialAsset,
+    MaterialModel, MaterialSway, MeshAsset, MeshVertex, PrimitiveShape,
+    SceneAsset, TextureAsset, TextureColorSpace, TextureFilter, TextureSampler,
     TextureWrap, WaterShading,
 };
 /// For game code that saves settings or state as JSON.
@@ -89,6 +92,10 @@ pub mod prelude {
         GpuBodySettings, InitialState, RayHit, SphereSpawn,
     };
     pub use crate::rendering::scene_renderer::RenderCapacityDiagnostics;
+    pub use crate::rendering::shader_pack::{
+        PackCost, PackOption, PackOptionKind, PackOptionValue, ShaderPackInfo,
+        ShaderPackSource, ShaderWorld,
+    };
     pub use crate::runtime::{
         ActiveSound, BeatClock, BusEffect, Caption, Easing, FrameTime,
         GpuBodyCommand, GpuCondition, GpuConditionShader, GpuConditionShaders,
@@ -100,6 +107,7 @@ pub mod prelude {
         Stick, TweenProperty, WaypointGraph,
     };
     pub use crate::rusting_game;
+    pub use crate::vertex_data;
     pub use crate::{generate_tangents, Handle, MeshAsset, MeshVertex};
     pub use crate::{AlphaMode, MaterialAsset, MaterialModel, MaterialSway};
     pub use crate::{AssetServer, Transform};

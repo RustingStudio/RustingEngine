@@ -370,6 +370,7 @@ fn hull_mesh(points: &[V]) -> Option<MeshAsset> {
         let u = (pb - pa).normalize();
         let first = mesh.vertices.len() as u32;
         mesh.vertices.extend([pa, pb, pc].map(|p| MeshVertex {
+            data: 0,
             position: p.into(),
             normal: normal.into(),
             uv: [p.dot(&u), p.dot(&normal.cross(&u))],

@@ -2498,6 +2498,25 @@ pub(super) fn update_burst_particles(
 #[derive(Resource, Clone, Debug, Default, PartialEq)]
 pub struct PerfOverlay(pub String);
 
+/// Insert it when the game draws the [`PerfOverlay`] text in a debug screen
+/// of its own: the engine then leaves the corner empty, and the text still
+/// updates once a second. F3 then no longer turns the perf text on or off;
+/// the game does that with [`PerfWanted`].
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerfOverlayByGame;
+
+/// While present, the window runner measures as F3 does: [`PerfOverlay`],
+/// [`GpuPassMs`], `GpuMemory` and the renderer's CPU timings update once a
+/// second. Unlike F3 it prints no `[rusting] perf` line.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerfWanted;
+
+/// Milliseconds of each timed GPU pass and part of the last measured frame,
+/// keyed `Shadow`, `Scene`, `Scene.terrain`..; updated once a second while
+/// F3, `RUSTING_PERF` or [`PerfWanted`] has measuring on.
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
+pub struct GpuPassMs(pub std::collections::BTreeMap<String, f64>);
+
 /// The [`PerfOverlay`] text, top right over a dark band.
 #[cfg(feature = "ui")]
 fn draw_perf_overlay(context: &egui::Context, overlay: Option<&PerfOverlay>) {
@@ -2650,10 +2669,11 @@ pub(super) fn draw_hud(
         Option<Res<RebindWait>>,
         Query<(Entity, &super::Name, &GlobalTransform)>,
     ),
-    (folder, mut fonts, mut found): (
+    (folder, mut fonts, mut found, perf_by_game): (
         Option<Res<crate::project_runner::ProjectFolder>>,
         bevy_ecs::system::Local<HudFonts>,
         bevy_ecs::system::Local<std::collections::HashMap<String, Entity>>,
+        Option<Res<PerfOverlayByGame>>,
     ),
 ) {
     let assets = folder.map_or_else(
@@ -2662,7 +2682,10 @@ pub(super) fn draw_hud(
     );
     let scale = text_scale.map_or(1.0, |scale| scale.0);
     let captions = caption_settings.as_deref().cloned().unwrap_or_default();
-    draw_perf_overlay(ui.context(), perf.as_deref());
+    draw_perf_overlay(
+        ui.context(),
+        perf.as_deref().filter(|_| perf_by_game.is_none()),
+    );
     draw_captions(
         ui.context(),
         audio.as_deref(),

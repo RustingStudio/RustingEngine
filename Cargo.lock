@@ -2967,7 +2967,7 @@ dependencies = [
 
 [[package]]
 name = "rusting-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bevy_ecs",
  "nalgebra",
@@ -2989,8 +2989,9 @@ dependencies = [
 
 [[package]]
 name = "rusting_engine"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
+ "ash",
  "bevy_ecs",
  "bincode",
  "bytemuck",

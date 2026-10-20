@@ -890,6 +890,28 @@ impl GameScene<'_> {
         self.world.resource_mut::<RenderSettings>().hard_shadows = hard;
     }
 
+    /// Turns the shader pack's composite pass `pass` (its `name` in
+    /// `pack.json`) on or off. An off pass records nothing; a full-scale one
+    /// passes the image through unchanged. The choice is kept by name across
+    /// option, preset and pack changes, and an unknown name is kept too.
+    pub fn set_composite_enabled(&mut self, pass: &str, enabled: bool) {
+        let mut state = crate::runtime::shader_packs::state(self.world);
+        if enabled {
+            state.composite_off.remove(pass);
+        } else if !state.composite_off.contains(pass) {
+            state.composite_off.insert(pass.to_owned());
+        }
+    }
+
+    /// Whether composite pass `pass` is on: true unless
+    /// [`set_composite_enabled`](Self::set_composite_enabled) turned it off.
+    #[must_use]
+    pub fn composite_enabled(&self, pass: &str) -> bool {
+        self.world
+            .get_resource::<crate::rendering::shader_pack::ShaderPackState>()
+            .is_none_or(|state| !state.composite_off.contains(pass))
+    }
+
     /// Caps the side of every texture uploaded to the GPU at `size` pixels;
     /// 0 removes the cap. Larger textures are halved until they fit and
     /// re-upload when the cap changes, so a Low preset can set 1024 to load
@@ -5268,6 +5290,8 @@ struct ProjectApplication {
     /// Each frame's length in milliseconds since the last line, and when
     /// the last frame ended.
     perf_frames: (Vec<f64>, Option<Instant>),
+    /// The game's `PerfWanted` was present at the last frame.
+    perf_wanted: bool,
     /// Press-to-present latency samples while the perf line is on.
     input_latency: crate::rendering::input_latency::InputLatency,
     /// Plays the audio queue; `None` without the `audio` feature or a device.
@@ -5293,6 +5317,55 @@ type BenchRun = (
 /// Environment variable that makes a running game print, once a second, its
 /// frame rate, frame-time percentiles and where the frame time goes.
 pub const PERF_ENV: &str = "RUSTING_PERF";
+
+/// The F3 overlay text: `summary`, the GPU total, then each pass of at
+/// least 0.005 ms in frame order with the scene parts indented under Scene
+/// and the shadow views summed under Shadow.
+fn perf_overlay_text(
+    summary: &str,
+    gpu: &crate::rendering::scene_renderer::GpuPassTimes,
+    parts: &crate::rendering::scene_renderer::GpuPartTimes,
+) -> String {
+    let ms = |time: std::time::Duration| time.as_secs_f64() * 1000.0;
+    let mut text = format!("{summary}\ngpu {:.2} ms", ms(gpu.total()));
+    let mut line = |label: &str, ms: f64| {
+        if ms >= 0.005 {
+            text += &format!("\n{label:<13}{ms:>6.2}");
+        }
+    };
+    let part_ms = |pass: FramePass, name: Option<&str>| {
+        parts
+            .0
+            .iter()
+            .filter(|(p, part, _)| {
+                *p == pass && name.is_none_or(|name| name == *part)
+            })
+            .map(|(.., time)| ms(*time))
+            .sum::<f64>()
+    };
+    for pass in FramePass::ALL {
+        let times: Vec<f64> = gpu
+            .0
+            .iter()
+            .filter(|(p, _)| *p == pass)
+            .map(|(_, time)| ms(*time))
+            .collect();
+        if times.is_empty() {
+            continue;
+        }
+        line(pass.label(), times.iter().sum());
+        match pass {
+            FramePass::Scene => {
+                for part in ["opaque", "terrain", "foliage", "sky"] {
+                    line(&format!("  {part}"), part_ms(pass, Some(part)));
+                }
+            }
+            FramePass::Shadow => line("  cascades", part_ms(pass, None)),
+            _ => {}
+        }
+    }
+    text
+}
 
 /// A bench frame's CPU work: the wall time of `App::update` (fixed steps,
 /// update, post update and extraction) plus the renderer's preparation and
@@ -5332,6 +5405,7 @@ impl ProjectApplication {
             perf_spent: [std::time::Duration::ZERO; 2],
             perf_fixed: (std::time::Duration::ZERO, 0),
             perf_frames: (Vec::new(), None),
+            perf_wanted: false,
             input_latency: Default::default(),
             audio: crate::audio_output::AudioOutput::open(),
             quit_at: std::env::var(crate::project::QUIT_AFTER_MS_ENV)
@@ -5449,6 +5523,27 @@ impl ProjectApplication {
     /// Prints `[rusting] perf` once a second while `RUSTING_PERF` or F3 has
     /// it on, and shows fps and frame time in the title and the overlay.
     fn report_perf(&mut self) {
+        // The game turns measuring on and off with `PerfWanted`.
+        let wanted = self
+            .runtime
+            .world()
+            .contains_resource::<crate::runtime::PerfWanted>();
+        if wanted != self.perf_wanted {
+            self.perf_wanted = wanted;
+            if wanted == self.perf.is_none() {
+                self.toggle_perf_overlay();
+            }
+        }
+        if !self
+            .runtime
+            .world()
+            .contains_resource::<crate::rendering::scene_renderer::GpuInfo>()
+        {
+            if let Some(renderer) = self.window.scene_renderer.as_ref() {
+                let info = renderer.gpu_info();
+                self.runtime.world_mut().insert_resource(info);
+            }
+        }
         let Some((since, frames)) = &mut self.perf else {
             return;
         };
@@ -5473,19 +5568,29 @@ impl ProjectApplication {
         if let Some(window) = self.window.windows.get_primary_window() {
             window.set_title(&format!("{} - {summary}", self.window.title));
         }
-        self.runtime
-            .world_mut()
-            .insert_resource(crate::runtime::PerfOverlay(summary));
         let ms = |time: std::time::Duration| time.as_secs_f64() * 1000.0;
         let mut cpu = *self
             .runtime
             .world()
             .resource::<crate::runtime::CpuFrameTimings>();
         let Some(renderer) = self.window.scene_renderer.as_mut() else {
+            self.runtime
+                .world_mut()
+                .insert_resource(crate::runtime::PerfOverlay(summary));
             return;
         };
         renderer.write_cpu_timings(&mut cpu);
         let gpu = renderer.gpu_pass_times();
+        let parts = renderer.gpu_part_times();
+        let breakdown = renderer.gpu_pass_breakdown();
+        self.runtime
+            .world_mut()
+            .insert_resource(crate::runtime::PerfOverlay(perf_overlay_text(
+                &summary, &gpu, &parts,
+            )));
+        self.runtime
+            .world_mut()
+            .insert_resource(crate::runtime::GpuPassMs(breakdown));
         let counters = renderer.render_counters();
         let mut line = format!(
             "[rusting] perf {fps:.0} fps ({:.2} ms/frame) | frame p50 {p50:.2} p95 {p95:.2} p99 {p99:.2} max {max:.2} ms | update {:.2} render {:.2} ms | CPU fixed {:.2} update {:.2} post_update {:.2} extract {:.2} prepare {:.2} record {:.2} ms | GPU {:.2} ms",
@@ -5500,7 +5605,6 @@ impl ProjectApplication {
             ms(cpu.recording),
             ms(gpu.total()),
         );
-        let parts = renderer.gpu_part_times();
         for (pass, time) in &gpu.0 {
             line += &format!(" | {} {:.2}", pass.label(), ms(*time));
             // Physics dispatches, since one pass hides which one is slow.
@@ -5538,6 +5642,23 @@ impl ProjectApplication {
             " | draws {} dispatches {} triangles {}",
             counters.draws, counters.dispatches, counters.triangles
         );
+        let memory = renderer.gpu_memory();
+        let mib = |bytes: u64| bytes as f64 / 1_048_576.0;
+        line += &format!(
+            " | VRAM process {:.0} of {:.0} MiB, renderer blocks {:.0} used {:.0} meshes {:.0} in pages {:.0} textures {:.0} shadow {:.0} MiB",
+            mib(memory.process_bytes),
+            mib(memory.budget_bytes),
+            mib(memory.reserved_bytes),
+            mib(memory.used_bytes),
+            mib(memory.mesh_bytes),
+            mib(memory.mesh_page_bytes),
+            mib(memory.texture_bytes),
+            mib(memory.shadow_bytes),
+        );
+        self.runtime.world_mut().insert_resource(memory);
+        if self.perf_wanted && std::env::var_os(PERF_ENV).is_none() {
+            return;
+        }
         let mut presses = self.input_latency.take_samples();
         if !presses.is_empty() {
             let [p50, _, _, max] = frame_percentiles(&mut presses);
@@ -5604,6 +5725,10 @@ impl ApplicationHandler for ProjectApplication {
                     if code == crate::runtime::KeyCode::F3
                         && event.state.is_pressed()
                         && !event.repeat
+                        && !self
+                            .runtime
+                            .world()
+                            .contains_resource::<crate::runtime::PerfOverlayByGame>()
                     {
                         self.toggle_perf_overlay();
                     }
@@ -6530,6 +6655,29 @@ macro_rules! rusting_game {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perf_overlay_lists_passes_in_frame_order() {
+        use crate::rendering::scene_renderer::{GpuPartTimes, GpuPassTimes};
+        let us = std::time::Duration::from_micros;
+        let gpu = GpuPassTimes(vec![
+            (FramePass::Scene, us(1500)),
+            (FramePass::Shadow, us(400)),
+            (FramePass::Shadow, us(100)),
+            (FramePass::ToneMap, us(2)),
+        ]);
+        let parts = GpuPartTimes(vec![
+            (FramePass::Shadow, "cascade0", us(300)),
+            (FramePass::Shadow, "cascade1", us(150)),
+            (FramePass::Scene, "terrain", us(1000)),
+            (FramePass::Scene, "sky", us(80)),
+        ]);
+        assert_eq!(
+            perf_overlay_text("60 fps", &gpu, &parts),
+            "60 fps\ngpu 2.00 ms\nShadow         0.50\n  cascades     0.45\n\
+             Scene          1.50\n  terrain      1.00\n  sky          0.08"
+        );
+    }
 
     #[cfg(feature = "ui")]
     #[test]

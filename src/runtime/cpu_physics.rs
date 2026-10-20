@@ -240,6 +240,7 @@ impl Heightfield {
                 let normal =
                     Vector3::new(-dx, 2.0 * self.spacing, -dz).normalize();
                 vertices.push(crate::assets::MeshVertex {
+                    data: 0,
                     position: [
                         origin[0] + column as f32 * self.spacing,
                         height(row, column),
@@ -313,6 +314,7 @@ impl Polygon2d {
             let first = mesh.vertices.len() as u32;
             mesh.vertices.extend(corners.iter().map(|&position| {
                 crate::assets::MeshVertex {
+                    data: 0,
                     position,
                     normal,
                     uv: [position[0], position[1]],

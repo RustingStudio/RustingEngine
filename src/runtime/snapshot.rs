@@ -597,6 +597,9 @@ pub(super) fn register_engine_types(types: &mut SnapshotTypes) {
     types.ignore::<RenderWorld>();
     types.ignore::<SceneComponentRegistry>();
     types.ignore::<super::signals::SignalHandlers>();
+    // The player's shader pack choice is a setting, not simulation state.
+    #[cfg(feature = "window")]
+    types.ignore::<crate::rendering::shader_pack::ShaderPackState>();
     // Rebuilt after every restore.
     types.ignore::<super::ClassIndex>();
     types.ignore::<bevy_ecs::observer::Observer>();

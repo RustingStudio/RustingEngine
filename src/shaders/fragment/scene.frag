@@ -17,6 +17,8 @@ layout(location = 10) flat in vec3 v_tint;
 layout(location = 11) flat in vec4 v_water;
 // Water crest foam, 0 to 1, from how far the vertex shader's waves pinch.
 layout(location = 12) in float v_crest;
+// Mesh vertex data: a block id and RUSTING_FLAG_* bits.
+layout(location = 13) flat in uint v_data;
 layout(location = 0) out vec4 f_color;
 layout(set = 1, binding = 0) uniform sampler2D base_color_texture;
 layout(set = 1, binding = 1) uniform sampler2D normal_texture;
@@ -73,6 +75,8 @@ layout(set = 2, binding = 1) readonly buffer Shadow {
     vec4 decal_surfaces[16];
 } shadow;
 layout(set = 2, binding = 2) uniform sampler2D environment_map;
+// The shadow map's raw depths, for the PCF blocker search.
+layout(set = 2, binding = 13) uniform sampler2D shadow_depth;
 layout(set = 2, binding = 3) uniform sampler2D scene_color;
 // Mip 0 of the depth pyramid: the opaque depth the reflection march tests.
 layout(set = 2, binding = 4) uniform sampler2D scene_depth;
@@ -142,6 +146,52 @@ vec3 paint_decals(vec3 color, inout float roughness, vec3 position,
     }
     return color;
 }
+// Sky settings and the environment map for hooks; see sky_access.glsl.
+#include "sky_access.glsl"
+// Water depths for hooks: metres of water along the view ray behind this
+// water fragment, and vertical metres down to the floor behind it. -1 when
+// unknown: not the blended pass, or no opaque depth copy this frame.
+#define RUSTING_WATER_DEPTH 1
+float rusting_water_view_depth = -1.0;
+float rusting_water_floor_depth = -1.0;
+// The shader pack's cloud layer this frame, for fog hooks that fade far
+// surfaces into the sky behind them (see cloud_layer.frag). Without a
+// layer the binding holds a white texture.
+layout(set = 2, binding = 14) uniform sampler2D cloud_layer;
+#define RUSTING_FOG_CLOUD_LAYER 1
+// The cloud layer the sky would show behind world point `p`: rgb the
+// clouds add, a how much sky shows through (sky * a + rgb). Clear (0, 0,
+// 0, 1) when the pack has no cloud layer.
+vec4 fog_cloud_layer(vec3 p) {
+    vec4 clip = camera.view_projection * vec4(p, 1.0);
+    vec4 layer = textureLod(cloud_layer, clip.xy / clip.w * 0.5 + 0.5, 0.0);
+    // A real layer never adds full white over a fully clear sky.
+    return layer == vec4(1.0) ? vec4(0.0, 0.0, 0.0, 1.0) : layer;
+}
+// The cloud layer's tiling noise (cloud_noise in cloud_layer.frag), so
+// surface hooks can follow the clouds the sky shows, for example to shade
+// the ground under them. White when the pack has no cloud layer.
+layout(set = 2, binding = 15) uniform sampler3D cloud_noise_map;
+#define RUSTING_CLOUD_NOISE 1
+vec4 cloud_noise(vec3 p) {
+    return textureLod(cloud_noise_map, p, 0.0);
+}
+// The shader pack's `textures` images in one atlas (white without any).
+// `rect` is an image's PACK_TEXTURE_<NAME> rectangle and `uv` 0..1 across
+// that image, top left first.
+layout(set = 2, binding = 16) uniform sampler2D pack_textures;
+#define RUSTING_PACK_TEXTURES 1
+vec4 pack_texture(vec4 rect, vec2 uv) {
+    return texture(pack_textures, mix(rect.xy, rect.zw, clamp(uv, 0.0, 1.0)));
+}
+vec4 pack_texture_lod(vec4 rect, vec2 uv, float lod) {
+    return textureLod(pack_textures, mix(rect.xy, rect.zw, clamp(uv, 0.0, 1.0)), lod);
+}
+// Share of the directional lights that reaches this fragment, which a
+// surface hook may lower (cloud shadows). Scales their diffuse, specular
+// and transmitted light, not the ambient or other lights.
+#define RUSTING_SUN_LIGHT 1
+float rusting_sun_light = 1.0;
 #include "fog.glsl"
 #include "surface.glsl"
 // 0 opaque, 1 blended, 2 screen-space reflection overlay on opaque surfaces.
@@ -151,23 +201,7 @@ const float SSR_MAX_ROUGHNESS = 0.5;
 // Light arriving from `direction`: the equirectangular environment map at
 // mip `lod` (image top is +Y), else the ambient hemisphere.
 vec3 environment(vec3 direction, float lod) {
-    if (shadow.environment.x > 0.5) {
-        vec2 uv = vec2(
-            atan(direction.z, direction.x) / (2.0 * PI) + 0.5,
-            acos(clamp(direction.y, -1.0, 1.0)) / PI
-        );
-        // Keep the poles off the opposite edge a repeating sampler wraps to,
-        // measured on the coarser of the two mips a trilinear lookup blends.
-        float half_texel =
-            0.5 / float(textureSize(environment_map, int(ceil(lod))).y);
-        uv.y = clamp(uv.y, half_texel, 1.0 - half_texel);
-        return textureLod(environment_map, uv, lod).rgb * shadow.environment.y;
-    }
-    return mix(
-        camera.ground_ambient.rgb,
-        camera.ambient.rgb,
-        direction.y * 0.5 + 0.5
-    );
+    return sky_lut_lod(direction, lod);
 }
 const vec3 PROBE_FORWARD[6] = vec3[](
     vec3(1.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0),
@@ -362,18 +396,32 @@ vec4 trace_reflection(vec3 direction, float roughness) {
     }
     return vec4(0.0);
 }
-float shadow_factor(vec3 surface_normal) {
+// Poisson disc for soft shadow taps, radius 1.
+const vec2 SHADOW_DISC[12] = vec2[](
+    vec2(-0.326, -0.406), vec2(-0.840, -0.074), vec2(-0.696, 0.457),
+    vec2(-0.203, 0.621), vec2(0.962, -0.195), vec2(0.473, -0.480),
+    vec2(0.519, 0.767), vec2(0.185, -0.893), vec2(0.507, 0.064),
+    vec2(0.896, 0.412), vec2(-0.322, -0.933), vec2(-0.792, -0.598));
+// Metres from blocker to receiver at which a shadow edge is softest.
+const float SHADOW_SOFT_DISTANCE = 4.0;
+// Share of the sun shadow's reach over which it fades out at the far end.
+const float SHADOW_FADE = 0.2;
+// How much of the shadowed light reaches `position`, offset from the
+// surface along `surface_normal`. `soft` filters with contact-hardening
+// PCF; otherwise one tap.
+float shadow_factor(vec3 position, vec3 surface_normal, bool soft) {
     // Directional lights pick the first cascade that reaches this depth,
     // point lights the cube face along the major axis away from the light;
     // each view is one tile of the atlas.
     int count = int(shadow.cascade_info.x);
     int tiles = int(shadow.cascade_info.y);
     int cascade = 0;
+    float fade = 0.0;
     if (count == 0) {
         return 1.0;
     }
     if (shadow.cascade_info.z > 0.5) {
-        vec3 away = v_world_position - shadow.cascade_forward.xyz;
+        vec3 away = position - shadow.cascade_forward.xyz;
         vec3 size = abs(away);
         if (size.x >= size.y && size.x >= size.z) {
             cascade = away.x > 0.0 ? 0 : 1;
@@ -383,7 +431,7 @@ float shadow_factor(vec3 surface_normal) {
             cascade = away.z > 0.0 ? 4 : 5;
         }
     } else {
-        float depth = dot(v_world_position, shadow.cascade_forward.xyz)
+        float depth = dot(position, shadow.cascade_forward.xyz)
             - shadow.cascade_forward.w;
         while (cascade < count - 1 && depth > shadow.cascade_far[cascade]) {
             cascade += 1;
@@ -391,6 +439,10 @@ float shadow_factor(vec3 surface_normal) {
         if (depth > shadow.cascade_far[count - 1]) {
             return 1.0;
         }
+        // Over the last part of the reach the shadow fades out, so its end
+        // is not a hard line across the ground.
+        float reach = shadow.cascade_far[count - 1];
+        fade = smoothstep(reach * (1.0 - SHADOW_FADE), reach, depth);
     }
     // One texel in the cascade's own 0..1 coordinates.
     vec2 texel = float(tiles) / vec2(textureSize(shadow_map, 0));
@@ -401,14 +453,13 @@ float shadow_factor(vec3 surface_normal) {
     // w (1 for the orthographic sun, the distance for a spot light) gives
     // the texel size at this surface.
     mat4 light = shadow.cascades[cascade];
-    vec4 surface_clip = light * vec4(v_world_position, 1.0);
+    vec4 surface_clip = light * vec4(position, 1.0);
     if (surface_clip.w <= 0.0) {
         return 1.0;
     }
     float texel_world = 2.0 * texel.x * surface_clip.w
         / length(vec3(light[0][0], light[1][0], light[2][0]));
-    vec3 position = v_world_position + surface_normal * 2.0 * texel_world;
-    vec4 clip = light * vec4(position, 1.0);
+    vec4 clip = light * vec4(position + surface_normal * 2.0 * texel_world, 1.0);
     vec3 coords = clip.xyz / clip.w;
     if (coords.z > 1.0) {
         return 1.0;
@@ -419,16 +470,45 @@ float shadow_factor(vec3 surface_normal) {
     #define SHADOW_TAP(offset) texture(shadow_map, vec3( \
         (tile + clamp(uv + (offset) * texel, texel * 0.5, 1.0 - texel * 0.5)) \
             / float(tiles), coords.z))
-    if (shadow.ambient_occlusion.y > 0.5) {
-        return SHADOW_TAP(vec2(0.0));
+    if (!soft) {
+        return mix(SHADOW_TAP(vec2(0.0)), 1.0, fade);
     }
+    // Blocker search: four gathers read the 4x4 depths around the pixel.
+    // None nearer the light than the surface: fully lit.
+    float blockers = 0.0;
+    float blocker_depth = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec2 offset = vec2((i & 1) == 0 ? -1.0 : 1.0, i < 2 ? -1.0 : 1.0);
+        vec4 depths = textureGather(shadow_depth, (tile
+            + clamp(uv + offset * texel, texel, 1.0 - texel)) / float(tiles), 0);
+        vec4 hit = vec4(lessThan(depths, vec4(coords.z)));
+        blockers += dot(hit, vec4(1.0));
+        blocker_depth += dot(hit, depths);
+    }
+    if (blockers == 0.0) {
+        return 1.0;
+    }
+    // The penumbra widens from one texel at contact to three a few metres
+    // from the blocker. Orthographic (sun) depth is linear in metres; a
+    // perspective view takes a middle width.
+    float radius = 1.5;
+    if (dot(abs(vec3(light[0][3], light[1][3], light[2][3])), vec3(1.0)) < 1e-6) {
+        float metres = (coords.z - blocker_depth / blockers)
+            / length(vec3(light[0][2], light[1][2], light[2][2]));
+        radius = mix(1.0, 3.0, clamp(metres / SHADOW_SOFT_DISTANCE, 0.0, 1.0));
+    }
+    if (blockers == 16.0 && radius < 1.5) {
+        return fade;
+    }
+    // 12 Poisson taps, turned per pixel by interleaved gradient noise.
+    float angle = 6.2831853 * fract(52.9829189
+        * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    mat2 turn = mat2(cos(angle), sin(angle), -sin(angle), cos(angle));
     float lit = 0.0;
-    for (int x = -1; x <= 1; ++x) {
-        for (int y = -1; y <= 1; ++y) {
-            lit += SHADOW_TAP(vec2(x, y));
-        }
+    for (int i = 0; i < 12; ++i) {
+        lit += SHADOW_TAP(turn * SHADOW_DISC[i] * radius);
     }
-    return lit / 9.0;
+    return mix(lit / 12.0, 1.0, fade);
 }
 void main() {
     vec4 base_color = v_color * texture(base_color_texture, v_uv);
@@ -532,6 +612,8 @@ void main() {
             vec4 behind = shadow.inverse_view_projection
                 * vec4(ndc, scene_depth_at(ndc), 1.0);
             behind.xyz /= behind.w;
+            rusting_water_view_depth = length(behind.xyz - v_world_position);
+            rusting_water_floor_depth = max(v_world_position.y - behind.y, 0.0);
             if (v_water.x > 0.0) {
                 // Light crosses more water the longer the view runs under
                 // the surface; open water over the far plane is deep.
@@ -557,10 +639,10 @@ void main() {
     vec4 packed = texture(metallic_roughness_texture, v_uv);
     Surface s = Surface(base_color, normal, v_surface.x * packed.b,
         v_surface.y * packed.g * terrain_bump.a,
-        v_emissive.rgb * texture(emissive_texture, v_uv).rgb);
+        v_emissive.rgb * texture(emissive_texture, v_uv).rgb, vec4(0.0));
     // camera.ambient.w carries the time.
     surface(SurfaceInput(v_uv, v_world_position, view_dir, v_color,
-        camera.ambient.w), s);
+        camera.ambient.w, v_data & 0xffffu, v_data & ~0xffffu, v_tangent), s);
     base_color = s.base_color;
     normal = normalize(s.normal);
     if (v_alpha.x == 1u && base_color.a < uintBitsToFloat(v_alpha.y)) {
@@ -583,7 +665,7 @@ void main() {
     bool unlit = v_emissive.w > 0.5 && camera.light_info.z != 2u;
     if (unlit || camera.light_info.z == 1u) {
         // Fog is off in debug views.
-        vec4 haze = fog_at(v_world_position);
+        vec4 haze = fog_at(v_world_position, v_color);
         f_color = vec4(base_color.rgb * alpha * haze.a + haze.rgb * alpha, alpha);
         return;
     }
@@ -624,7 +706,7 @@ void main() {
     }
     // The overlay's difference is seen through the same fog as the
     // opaque surface under it.
-    vec4 haze = fog_at(v_world_position);
+    vec4 haze = fog_at(v_world_position, v_color);
     if (PASS == 2u) {
         f_color = vec4(
             (traced.rgb - reflection) * traced.a * env_fresnel * occlusion
@@ -661,6 +743,7 @@ void main() {
     uint cluster = (slice * 9u + tile.y) * 16u + tile.x;
     uint cluster_first = clusters.data[2u * cluster];
     uint directional = camera.light_info.w;
+    bool subsurface = any(greaterThan(s.subsurface.rgb, vec3(0.0)));
     uint light_count = directional + clusters.data[2u * cluster + 1u];
     for (uint step = 0; step < light_count; ++step) {
         uint index = step < directional
@@ -730,8 +813,26 @@ void main() {
         if (attenuation <= 0.0) {
             continue;
         }
-        if (index + 1u == camera.light_info.y && (v_alpha.z & 2u) != 0u) {
-            attenuation *= shadow_factor(vertex_normal);
+        bool shadowed = index + 1u == camera.light_info.y
+            && (v_alpha.z & 2u) != 0u;
+        if (kind < 0.5) {
+            attenuation *= rusting_sun_light;
+        }
+        // Thin-surface transmission (Surface.subsurface): directional light
+        // through the surface from behind, shadowed by one tap `thickness`
+        // past it toward the light.
+        if (subsurface && kind < 0.5) {
+            float through = 0.5 * max(dot(-normal, to_light), 0.0)
+                + pow(max(dot(-view_dir, to_light), 0.0), 8.0);
+            float lit = shadowed ? shadow_factor(
+                v_world_position + to_light * s.subsurface.a, vec3(0.0), false)
+                : 1.0;
+            result += s.subsurface.rgb * light.color_intensity.rgb
+                * light.color_intensity.w * through * lit * rusting_sun_light * alpha;
+        }
+        if (shadowed) {
+            attenuation *= shadow_factor(v_world_position, vertex_normal,
+                shadow.ambient_occlusion.y < 0.5);
         }
         float n_dot_l = max(dot(normal, to_light), 0.0);
         if (n_dot_l <= 0.0) {

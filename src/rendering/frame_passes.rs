@@ -13,6 +13,13 @@ use vulkano::image::ImageLayout;
 /// One pass of a `SceneRenderer` frame, in submission order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FramePass {
+    /// The shader pack's sky LUT drawn and its mip chain. Only frames whose
+    /// pack has a `sky_lut` program and whose sky lights the scene.
+    SkyLut,
+    /// The shader pack's cloud layer at a fraction of the screen, read by
+    /// the sky in the scene pass. Only frames whose pack's `clouds`
+    /// program has a `scale` below 1.
+    Clouds,
     /// Staged material texture copies and physics state carry-over after a
     /// body buffer grows. Only frames that have either.
     Uploads,
@@ -50,6 +57,10 @@ pub enum FramePass {
     /// pass, subpass 0). Frames with refracting or glossy materials only;
     /// other frames draw blended objects in the scene pass.
     Transparent,
+    /// Shader pack composite passes over the finished HDR, reading depth
+    /// and the shadow map, and copying the result back into the HDR. Only
+    /// frames whose shader pack lists composite passes.
+    Composite,
     /// Bright parts of the finished HDR blurred through a mip chain. Only
     /// frames with bloom.
     Bloom,
@@ -108,7 +119,9 @@ pub struct LayoutTransition {
 }
 
 impl FramePass {
-    pub const ALL: [FramePass; 17] = [
+    pub const ALL: [FramePass; 20] = [
+        FramePass::SkyLut,
+        FramePass::Clouds,
         FramePass::Uploads,
         FramePass::Physics,
         FramePass::Culling,
@@ -121,6 +134,7 @@ impl FramePass {
         FramePass::LateScene,
         FramePass::SceneColor,
         FramePass::Transparent,
+        FramePass::Composite,
         FramePass::Bloom,
         FramePass::Exposure,
         FramePass::ToneMap,
@@ -131,6 +145,8 @@ impl FramePass {
     /// The debug-utils label the pass is recorded under.
     pub fn label(self) -> &'static str {
         match self {
+            FramePass::SkyLut => "SkyLut",
+            FramePass::Clouds => "Clouds",
             FramePass::Uploads => "Uploads",
             FramePass::Physics => "Physics",
             FramePass::Culling => "Culling",
@@ -143,6 +159,7 @@ impl FramePass {
             FramePass::LateScene => "LateScene",
             FramePass::SceneColor => "SceneColor",
             FramePass::Transparent => "Transparent",
+            FramePass::Composite => "Composite",
             FramePass::Bloom => "Bloom",
             FramePass::Exposure => "Exposure",
             FramePass::ToneMap => "ToneMap",
@@ -175,6 +192,10 @@ impl FramePass {
             }
         }
         match self {
+            // Its image is only read as the environment map after it.
+            FramePass::SkyLut => &[],
+            // Its images are only read by the sky draw and the next frame.
+            FramePass::Clouds => &[],
             FramePass::Uploads => {
                 const {
                     &[
@@ -264,6 +285,16 @@ impl FramePass {
                         read(PhysicsStates, None),
                         read(DepthPyramid, Some(ShaderReadOnlyOptimal)),
                         write(DrawCommands, None),
+                    ]
+                }
+            }
+            FramePass::Composite => {
+                const {
+                    &[
+                        read(ShadowMap, Some(ShaderReadOnlyOptimal)),
+                        read(SceneDepth, Some(ShaderReadOnlyOptimal)),
+                        // Sampled, then overwritten by a copy.
+                        write(HdrColor, Some(ShaderReadOnlyOptimal)),
                     ]
                 }
             }
@@ -639,12 +670,24 @@ mod tests {
                 FramePass::Transparent,
             ),
             (
+                SceneDepth,
+                DepthStencilAttachmentOptimal,
+                ShaderReadOnlyOptimal,
+                FramePass::Composite,
+            ),
+            (
                 HdrColor,
                 ColorAttachmentOptimal,
                 ShaderReadOnlyOptimal,
-                FramePass::Bloom,
+                FramePass::Composite,
             ),
             (Bloom, General, ShaderReadOnlyOptimal, FramePass::ToneMap),
+            (
+                SceneDepth,
+                ShaderReadOnlyOptimal,
+                DepthStencilAttachmentOptimal,
+                FramePass::DebugOverlay,
+            ),
         ]
         .map(|(resource, from, to, before)| LayoutTransition {
             resource,
@@ -759,12 +802,12 @@ mod tests {
         assert_eq!(
             spans,
             [
-                (ShadowMap, 3, 11),
-                (SceneDepth, 4, 16),
-                (AmbientOcclusion, 5, 11),
-                (HdrColor, 6, 14),
-                (DepthPyramid, 7, 11),
-                (Bloom, 12, 14),
+                (ShadowMap, 5, 14),
+                (SceneDepth, 6, 19),
+                (AmbientOcclusion, 7, 13),
+                (HdrColor, 8, 17),
+                (DepthPyramid, 9, 13),
+                (Bloom, 15, 17),
             ]
         );
         let lifetime =

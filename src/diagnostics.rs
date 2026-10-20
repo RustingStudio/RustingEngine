@@ -673,6 +673,18 @@ pub const CODES: &[CodeInfo] = &[
         "rusting check --json",
     ),
     code(
+        "SHADER_PACK_COMPILE",
+        "A shader pack hook did not compile with glslc; the game falls back to the project's default pack, else the built-in shading, and shows a red banner.",
+        "Fix the GLSL at the file and line in the message, then press F3+T (debug builds reload by themselves). glslc must be on PATH or in RUSTING_GLSLC.",
+        "assets/shaderpacks/tiny/terrain.frag:12: 'tint' : undeclared identifier",
+    ),
+    code(
+        "SHADER_PACK_INVALID",
+        "A shader pack's pack.json or hook file is malformed: bad JSON, an unknown program, a missing preset or option field, or a hook without its `#rusting <hook> 1` line.",
+        "Fix the file and line in the message; `rusting docs show guide/shader-packs` lists every pack.json key.",
+        "rusting docs show guide/shader-packs",
+    ),
+    code(
         "VULKAN_UNAVAILABLE",
         "No Vulkan device could render; captures fall back to CPU-only validation.",
         "Install a Vulkan driver, or Mesa lavapipe for a software device (see docs/dev-environment.md).",

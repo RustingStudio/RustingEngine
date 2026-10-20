@@ -24,6 +24,15 @@ point light with `shadows`. The sun's shadow uses cascades, sharp near the
 camera: 2 at `ShadowQuality::Low`, 3 at `Medium` and 4 at `High`; a point light's shadow renders six cube faces. A mesh's `cast_shadows` and
 `receive_shadows` apply to that one shadow.
 
+Shadow edges harden near contact and soften with distance: a sun shadow is
+about one shadow-map texel wide where an object touches the ground and
+three texels wide a few metres from it, so a tree's foot is crisp and its
+canopy's shade is soft. Spot and point light shadows keep a fixed width.
+`scene.set_hard_shadows(true)` (or Hard shadows in the editor's project
+settings) turns the filter off for one crisp tap. `Mask` materials, such as
+leaves, cast shadows through their texture's holes; `Blend` materials cast
+none.
+
 Point and spot lights have a `radius`: the size of the glowing bulb, in
 metres. At 0 a shiny floor reflects the lamp as a pinpoint; a paper
 lantern at 0.2 reflects as a soft disc. Lighting of matte surfaces does

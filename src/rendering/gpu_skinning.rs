@@ -27,8 +27,8 @@ pub(super) struct SkinInputs {
     pub revision: u64,
     pub vertex_count: u32,
     pub target_count: u32,
-    /// 16 floats per vertex, laid out like `SceneVertex`.
-    pub base: Subbuffer<[f32]>,
+    /// 16 words per vertex, laid out like `SceneVertex`.
+    pub base: Subbuffer<[u32]>,
     pub joints: Subbuffer<[[u32; 4]]>,
     pub weights: Subbuffer<[[f32; 4]]>,
     /// Per blend shape and vertex: position offset, then normal offset.
@@ -70,16 +70,7 @@ impl SkinInputs {
         let base = mesh
             .vertices
             .iter()
-            .flat_map(|v| {
-                [
-                    v.position.as_slice(),
-                    &v.normal,
-                    &v.uv,
-                    &v.tangent,
-                    &v.color,
-                ]
-                .concat()
-            })
+            .flat_map(super::scene_renderer::SceneVertex::words)
             .collect();
         // A vertex without skin weights has none, so it stays put.
         let (joints, weights) = (0..count)
@@ -115,7 +106,7 @@ impl SkinInputs {
             revision,
             vertex_count: count as u32,
             target_count: morph.positions.len() as u32,
-            base: upload(allocator, base, 0.0)?,
+            base: upload(allocator, base, 0)?,
             joints: upload(allocator, joints, [0; 4])?,
             weights: upload(allocator, weights, [0.0; 4])?,
             morph: upload(allocator, morph_rows, 0.0)?,

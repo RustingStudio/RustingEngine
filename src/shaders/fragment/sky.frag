@@ -40,10 +40,29 @@ layout(set = 2, binding = 1) readonly buffer Shadow {
     vec4 sky[4];
 } shadow;
 layout(set = 2, binding = 2) uniform sampler2D environment_map;
+#ifdef RUSTING_CLOUD_LAYER_BOUND
+// The pack's cloud layer this frame; see cloud_layer.frag.
+layout(set = 2, binding = 14) uniform sampler2D cloud_layer;
+#endif
+// The shader pack's `textures` images in one atlas (white without any).
+// `rect` is an image's PACK_TEXTURE_<NAME> rectangle and `uv` 0..1 across
+// that image, top left first.
+layout(set = 2, binding = 16) uniform sampler2D pack_textures;
+#define RUSTING_PACK_TEXTURES 1
+vec4 pack_texture(vec4 rect, vec2 uv) {
+    return texture(pack_textures, mix(rect.xy, rect.zw, clamp(uv, 0.0, 1.0)));
+}
+vec4 pack_texture_lod(vec4 rect, vec2 uv, float lod) {
+    return textureLod(pack_textures, mix(rect.xy, rect.zw, clamp(uv, 0.0, 1.0)), lod);
+}
+// Sky settings, sky.glsl and the environment map for hooks; see
+// sky_access.glsl.
+#include "sky_access.glsl"
 #include "fog.glsl"
-#include "sky.glsl"
 // The sky shader hook; see sky_shader.glsl.
 #include "sky_shader.glsl"
+// The shader pack clouds hook; see clouds_shader.glsl.
+#include "clouds_shader.glsl"
 void main() {
     vec4 veil = fog_sky(v_ndc);
     vec3 start = fog_unproject(v_ndc, 0.0);
@@ -82,6 +101,15 @@ void main() {
     }
 #ifdef RUSTING_CUSTOM_SKY
     sky(SkyInput(direction, camera.ambient.w), sky_color);
+    replace = true;
+#endif
+#ifdef RUSTING_CUSTOM_CLOUDS
+    clouds(SkyInput(direction, camera.ambient.w), sky_color);
+    replace = true;
+#endif
+#ifdef RUSTING_CLOUD_LAYER_BOUND
+    vec4 layer = textureLod(cloud_layer, v_ndc * 0.5 + 0.5, 0.0);
+    sky_color = sky_color * layer.a + layer.rgb;
     replace = true;
 #endif
     f_color = replace ? vec4(veil.rgb + veil.a * sky_color, 0.0) : veil;
