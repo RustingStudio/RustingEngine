@@ -114,6 +114,6 @@ and before/after measurements so results can be reproduced.
 
 ## License
 
-RustingEngine uses the [Rusting Engine License 1.0](LICENSE.md). Games and other
+RustingEngine uses the [Rusting Engine License 1.0 with an additional restriction on training by Anthropic](LICENSE.md). Games and other
 created works may be commercial. Redistribution of the engine is subject to the
 license terms and attribution requirements.

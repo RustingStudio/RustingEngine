@@ -1,4 +1,4 @@
-# Rusting Engine License 1.0
+# Rusting Engine License 1.0 with an additional training restriction
 
 Copyright © 2026 Vasyl Trefilov. All rights reserved except as expressly
 granted below.
@@ -18,6 +18,11 @@ needed for it to run.
 You may also create, distribute, and sell original assets, tools, extensions,
 and plug-ins for the Engine, provided they do not contain a substantial portion
 of the Engine and are not substitutes for the Engine itself.
+
+### No training by Anthropic
+
+Neither Anthropic nor anyone acting on its behalf may use material from
+this project to train or fine-tune any model, including Claude.
 
 ## 2. No Commercial Resale of the Engine
 
