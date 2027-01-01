@@ -1,0 +1,90 @@
+#version 450
+// Equal spheres in a central field. The next grid is built while integrating,
+// so after initialization there is no separate build or snapshot dispatch.
+layout(local_size_x=128) in;
+struct Body {
+    vec3 position; uint next;
+    vec3 velocity; uint contacts;
+};
+layout(set=0,binding=0) readonly buffer Source { Body src[]; };
+layout(set=0,binding=1) writeonly buffer Target { Body dst[]; };
+layout(set=0,binding=2) readonly buffer Heads { uint heads[]; };
+layout(set=0,binding=3) buffer NewHeads { uint new_heads[]; };
+layout(push_constant) uniform Params {
+    vec4 planet; // xyz center, w radius
+    vec4 motion; // diameter, GM, dt, restitution
+    float friction;
+    uint count;
+    uint mask;
+    uint initialize;
+} pc;
+
+// Neighbouring cells have distinct low three bits. Even a hash alias
+// outside the neighbourhood cannot cause a pair to be counted twice.
+uint bucket(ivec3 cell) {
+    uvec3 c = uvec3(cell);
+    uint h = c.x * 73856093u ^ c.y * 19349663u ^ c.z * 83492791u;
+    return ((h << 3) & pc.mask) | (c.x & 1u) | ((c.y & 1u)<<1) | ((c.z & 1u)<<2);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    Body me = src[i];
+    precise vec3 p = me.position;
+    precise vec3 v = me.velocity;
+    float diameter = pc.motion.x;
+    float dt = pc.motion.z;
+    float bounce = 1.0 + pc.motion.w;
+    float scale = 0.5 / diameter;
+    uint hits = 0u;
+    if (pc.initialize == 0u) {
+        // Cell edge = twice the contact distance. The bounding interval
+        // [p-d,p+d) intersects two cells per axis, including below zero.
+        ivec3 base = ivec3(floor(p * scale - vec3(0.5)));
+        vec3 lo = vec3(0), hi = vec3(0), slow = vec3(0), fast = vec3(0);
+        for (int k=0; k<8; ++k) {
+            ivec3 cell = base + ivec3(k&1, (k>>1)&1, k>>2);
+            for (uint j=heads[bucket(cell)]; j!=0xffffffffu; j=src[j].next) {
+                if (i==j) continue;
+                precise vec3 delta = p - src[j].position;
+                precise float d2 = dot(delta,delta);
+                if (d2 >= diameter*diameter) continue;
+                ++hits;
+                float d = sqrt(d2);
+                vec3 n = d > 0.0 ? delta/d : vec3(i<j ? -1.0 : 1.0,0,0);
+                precise vec3 push = n * (0.5*(diameter-d));
+                // Rusting's component-wise extrema reduction is independent
+                // of insertion order, including crowded cells and hash ties.
+                lo = min(lo,push); hi = max(hi,push);
+                precise vec3 relative = v - src[j].velocity;
+                float closing = dot(relative,n);
+                if (closing < 0.0) {
+                    vec3 tangent = relative - n*closing;
+                    float drag = min(1.0,-pc.friction*closing/max(length(tangent),1e-8));
+                    precise vec3 change = -0.5*(n*closing*bounce + tangent*drag);
+                    slow = min(slow,change); fast = max(fast,change);
+                }
+            }
+        }
+        p += hi + lo;
+        v += fast + slow;
+        vec3 r = p - pc.planet.xyz;
+        float r2 = max(dot(r,r), 1e-6);
+        v -= r * ((pc.motion.y * dt) / (r2 * sqrt(r2)));
+        p += v*dt;
+        r = p - pc.planet.xyz;
+        float radius = pc.planet.w + 0.5*diameter;
+        if (dot(r,r) < radius*radius) {
+            ++hits;
+            float d = length(r);
+            vec3 n = d>0.0 ? r/d : vec3(0,1,0);
+            p = pc.planet.xyz + radius*n;
+            v -= n * (bounce*min(0.0,dot(n,v)));
+        }
+    }
+    // Only the list topology depends on scheduling. Every body owns a
+    // link, so even a bucket containing the entire swarm cannot overflow.
+    uint link = atomicExchange(new_heads[bucket(ivec3(floor(p*scale)))],i);
+    dst[i] = Body(p,link,v,hits);
+}

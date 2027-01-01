@@ -1,0 +1,5 @@
+Using device NVIDIA GeForce RTX 3060, type: DiscreteGpu
+GPU bodies 10001
+[rusting] first playable frame after 408 ms
+[rusting] bench {"bound":"cpu","cpu_p50_ms":1.018371,"frames":1200,"gpu_p50_ms":0.754432,"max_ms":1.8981899999999998,"mean_ms":1.2089736633333337,"p50_ms":1.198333,"p95_ms":1.27578,"p99_ms":1.369748,"passes_p50_ms":{"Culling":0.0020480000000000003,"Physics":0.48819199999999996,"Physics.contacts":0.26624,"Physics.grid":0.09715199999999999,"Physics.hash":0.008192000000000001,"Physics.oversized":0.098304,"Physics.step":0.018432,"Scene":0.198656,"Scene.opaque":0.198656,"Shadow":0.025599999999999998,"ToneMap":0.038912}}
+extent PhysicalSize { width: 1920, height: 1080 } fullscreen true

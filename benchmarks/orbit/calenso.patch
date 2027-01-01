@@ -1,0 +1,303 @@
+diff --git a/Makefile b/Makefile
+index ea55eb6..199b023 100644
+--- a/Makefile
++++ b/Makefile
+@@ -23,7 +23,7 @@ INCLUDES  := -Isrc \
+ PKG_CFLAGS  := $(shell pkg-config --cflags sdl3 libpng)
+ SDL_CFLAGS  := $(shell pkg-config --cflags sdl3)
+
+-CXXFLAGS    := -std=c++20 -O2 -g -Wall -Wextra -Wno-missing-field-initializers $(DEFINES) $(INCLUDES) $(PKG_CFLAGS)
++CXXFLAGS    := -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Wno-missing-field-initializers $(DEFINES) $(INCLUDES) $(PKG_CFLAGS)
+ THIRD_FLAGS := -std=c++20 -O2 -w $(DEFINES) $(INCLUDES) $(SDL_CFLAGS)
+ LDFLAGS     := $(shell pkg-config --libs sdl3 libpng) -ldl -lpthread
+
+diff --git a/examples/asteroid_bench/asteroid_bench_layer.cpp b/examples/asteroid_bench/asteroid_bench_layer.cpp
+index a122b68..b332391 100644
+--- a/examples/asteroid_bench/asteroid_bench_layer.cpp
++++ b/examples/asteroid_bench/asteroid_bench_layer.cpp
+@@ -1,3 +1,4 @@
++#include <fstream>
+ #include "asteroid_bench_layer.hpp"
+
+ #include "core/log.hpp"
+@@ -146,91 +147,19 @@ void AsteroidBenchLayer::spawn_asteroid_swarm(Engine& engine, int count) {
+     std::vector<SwarmBodyInit> bodies;
+     bodies.reserve(static_cast<size_t>(asteroid_count_));
+
+-    // Deterministic re-seed per count so respawns are crisp and repeatable yet fresh
+-    rng_state_ = 0x5A17C93Du ^ (static_cast<uint32_t>(asteroid_count_) * 2654435761u)
+-                             ^ (static_cast<uint32_t>(gravity_mode_) * 2246822519u);
+
+-    constexpr float kInnerR = 22.0f;
+-    constexpr float kOuterR = 128.0f;
+-    constexpr float kHalfHeight = 3.8f;
+-    constexpr int   kSpiralArms = 4;
+-
+-    // Effective GM used to calibrate crossing orbital velocities even when spawned in Zero-G mode
+-    const float ref_gm = (params_.gm > 100.0f) ? params_.gm : 22000.0f;
+-
+-    for (int i = 0; i < asteroid_count_; ++i) {
++    params_.gm=22000.f;
++    params_.softening=0.f;
++    params_.linear_damping=0.f;
++    params_.planet_restitution=0.62f;
++    params_.cell_size=1.f;
++    std::ifstream input("../orbit.bin",std::ios::binary);
++    for(int i=0;i<asteroid_count_;++i){
+         SwarmBodyInit b{};
+-
+-        // Area-weighted radial distribution with slight inner concentration so collisions erupt from frame 1
+-        const float u_r = next_unorm(rng_state_);
+-        const float radial_t = std::pow(u_r, 0.72f);
+-        const float r = kInnerR + radial_t * (kOuterR - kInnerR);
+-
+-        // 4-arm logarithmic spiral galaxy / accretion disk silhouette
+-        const int   arm = i % kSpiralArms;
+-        const float arm_angle = float(arm) * (kTwoPi / float(kSpiralArms));
+-        const float log_twist = 2.65f * std::log(r / kInnerR);
+-
+-        // Tight spiral core + softer inter-arm scatter so neighboring arms shear and collide
+-        const float g1 = next_snorm(rng_state_);
+-        const float g2 = next_snorm(rng_state_);
+-        const float angular_spread = (0.28f + 0.36f * radial_t) * 0.5f * (g1 + g2);
+-        const float theta = arm_angle + log_twist + angular_spread;
+-
+-        const float cos_t = std::cos(theta);
+-        const float sin_t = std::sin(theta);
+-
+-        // Thin vertical disk thickness +-3.8 m (tapered smoothly near inner edge)
+-        const float h_tri = 0.5f * (next_snorm(rng_state_) + next_snorm(rng_state_));
+-        const float h_env = 0.62f + 0.38f * radial_t;
+-        const float y = std::clamp(h_tri * kHalfHeight * h_env, -kHalfHeight, kHalfHeight);
+-
+-        b.position = params_.planet_center + glm::vec3(r * cos_t, y, r * sin_t);
+-
+-        // Rocky asteroid radius 0.42..0.78 m (fits cleanly inside cell_size = 1.85 m)
+-        const float u_rad = next_unorm(rng_state_);
+-        b.radius = 0.42f + (u_rad * u_rad) * 0.36f;
+-
+-        // Tangential (counter-clockwise) and outward radial unit vectors in the XZ plane
+-        const glm::vec3 radial_dir(cos_t, 0.0f, sin_t);
+-        const glm::vec3 tangent_dir(-sin_t, 0.0f, cos_t);
+-        const float v_circ = std::sqrt(ref_gm / std::max(r, 1.0f));
+-
+-        float tang_scale = 0.83f;
+-        float rad_scale  = 0.0f;
+-        float vert_scale = 0.03f;
+-
+-        if (gravity_mode_ == 0) {
+-            // Sub-Keplerian + crossing orbital velocities (0.72..0.94 * sqrt(GM/r))
+-            // Guarantees simultaneous inward pull + active asteroid-asteroid & planet collisions!
+-            tang_scale = 0.72f + next_unorm(rng_state_) * 0.22f;
+-            rad_scale  = -0.05f + next_snorm(rng_state_) * 0.10f;
+-            vert_scale = next_snorm(rng_state_) * 0.045f;
+-        } else if (gravity_mode_ == 1) {
+-            // High-Gravity Collapse Crunch: strongly sub-Keplerian infall into a colliding shell
+-            tang_scale = 0.38f + next_unorm(rng_state_) * 0.26f;
+-            rad_scale  = -0.18f + next_snorm(rng_state_) * 0.08f;
+-            vert_scale = next_snorm(rng_state_) * 0.05f;
+-        } else if (gravity_mode_ == 2) {
+-            // Hyper-Orbit Ring: crisp near-Keplerian multi-arm streams
+-            tang_scale = 0.94f + next_unorm(rng_state_) * 0.10f;
+-            rad_scale  = next_snorm(rng_state_) * 0.04f;
+-            vert_scale = next_snorm(rng_state_) * 0.02f;
+-        } else {
+-            // Zero-G Collision Drift: inward-converging crossing streams for elastic ricochets
+-            tang_scale = 0.34f + next_unorm(rng_state_) * 0.32f;
+-            rad_scale  = -0.26f + next_snorm(rng_state_) * 0.18f;
+-            vert_scale = next_snorm(rng_state_) * 0.06f;
+-        }
+-
+-        b.velocity = tangent_dir * (v_circ * tang_scale)
+-                   + radial_dir * (v_circ * rad_scale)
+-                   + glm::vec3(0.0f, v_circ * vert_scale, 0.0f);
+-
+-        b.heat = 0.0f;
+-        b.spin = glm::vec3(next_snorm(rng_state_), next_snorm(rng_state_), next_snorm(rng_state_)) * 2.4f;
+-        b.seed = next_unorm(rng_state_);
+-
++        b.radius=0.5f;
++        input.read(reinterpret_cast<char*>(&b.position),12);
++        input.read(reinterpret_cast<char*>(&b.velocity),12);
++        if (!input) std::abort();
+         bodies.push_back(b);
+     }
+
+@@ -247,13 +176,13 @@ void AsteroidBenchLayer::on_init(Engine& engine) {
+     // 1. Position camera at elevated 3/4 cosmic overview looking cleanly across the swirling disk
+     Camera& cam = engine.camera();
+     if (!engine.config().has_start_pos) {
+-        cam.position = glm::dvec3(0.0, 92.0, 148.0);
++        cam.position = glm::dvec3(0.0, 125.0, 200.0);
+     }
+     if (!engine.config().has_start_angles) {
+         cam.yaw = 0.0f;
+-        cam.pitch = -0.54f;
++        cam.pitch = -std::atan2(125.f,200.f);
+     }
+-    cam.fov_deg = 52.0f;
++    cam.fov_deg = 60.0f;
+     cam.move_speed = 60.0;
+     cam.mode = MovementMode::FreeFly;
+
+@@ -369,7 +298,7 @@ void AsteroidBenchLayer::on_direct_compute(Engine& engine, VkCommandBuffer cmd,
+         return;
+     }
+     // Clamp dt so OS window drags / stalls never blow up orbital integration
+-    const double sim_dt = std::clamp(dt, 0.0, 1.0 / 30.0);
++    const double sim_dt = 1.0 / 60.0;
+     swarm_.record_compute(cmd, engine.vk(), engine.profiler(), frame_slot, sim_dt, params_);
+     stats_ = swarm_.read_stats();
+ }
+diff --git a/shaders/physics/swarm_render.vert b/shaders/physics/swarm_render.vert
+index b3dcfd0..c5b8078 100644
+--- a/shaders/physics/swarm_render.vert
++++ b/shaders/physics/swarm_render.vert
+@@ -79,24 +79,10 @@ void main() {
+         vec3  spin   = b.spin_seed.xyz;
+         float seed   = b.spin_seed.w;
+
+-        // Deterministic anisotropic boulder proportions + jagged rocky vertex displacement
+-        vec3 stretch = vec3(
+-            0.88 + 0.24 * fract(seed * 17.31),
+-            0.84 + 0.28 * fract(seed * 29.73 + 0.37),
+-            0.88 + 0.24 * fract(seed * 43.19 + 0.71)
+-        );
+-        float disp = asteroid_displacement(in_pos, seed);
+-        vec3 local_p = in_pos * (disp * stretch);
+-
+-        float spin_rate = length(spin);
+-        vec3 spin_axis = (spin_rate > 1e-4)
+-                             ? (spin / spin_rate)
+-                             : normalize(vec3(sin(seed * 12.7), 0.75, cos(seed * 19.3)));
+-        float angle = spin_rate * t + seed * 6.2831853;
+-
+-        vec3 rot_p = rotate_rodrigues(local_p, spin_axis, angle);
+-        vec3 rot_n = normalize(rotate_rodrigues(in_normal / stretch, spin_axis, angle));
+
++        vec3 rot_p=in_pos;
++        vec3 rot_n=in_normal;
++        float disp=1.;
+         vec3 world_pos = center + rot_p * rad;
+         vec3 pos_rte   = world_pos - pc.cam_pos_time.xyz;
+
+diff --git a/src/core/window.cpp b/src/core/window.cpp
+index a17598c..a479059 100644
+--- a/src/core/window.cpp
++++ b/src/core/window.cpp
+@@ -73,6 +73,7 @@ bool Window::init(const char* title, int width, int height, int preferred_monito
+         SDL_SetWindowPosition(window_, pos_x, pos_y);
+     }
+
++    if(!SDL_SetWindowFullscreen(window_,true)) { CL_ERROR("SDL","%s",SDL_GetError()); return false; } SDL_SyncWindow(window_);
+     int pw = 0, ph = 0;
+     SDL_GetWindowSizeInPixels(window_, &pw, &ph);
+     width_ = static_cast<uint32_t>(std::max(0, pw));
+diff --git a/src/engine/engine.cpp b/src/engine/engine.cpp
+index d2c5644..9daa921 100644
+--- a/src/engine/engine.cpp
++++ b/src/engine/engine.cpp
+@@ -574,6 +574,18 @@ int Engine::run() {
+                 VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
+
+             vk_.end_frame(img_idx);
++            static auto prev=Clock::now();
++            static std::vector<double> physics;
++            const auto now=Clock::now();
++            if(vk_.total_frames()==60) prev=now;
++            if(vk_.total_frames()>60){
++                for(auto& r:profiler_.results()) if(r.name=="GPU Swarm Physics") physics.push_back(r.ms_instant);
++                if(vk_.total_frames()==cfg_.max_frames){
++                    std::sort(physics.begin(),physics.end());
++                    auto ext=vk_.swapchain_extent();
++                    std::printf("ORBIT %ux%u frames=%zu seconds=%.8f physics_ms=%.8f\n",ext.width,ext.height,physics.size(),std::chrono::duration<double>(now-prev).count(),physics.at((physics.size()-1)/2));
++                }
++            }
+
+             if (pending_screenshot_) {
+                 pending_screenshot_ = false;
+diff --git a/src/physics/gpu_swarm_physics.cpp b/src/physics/gpu_swarm_physics.cpp
+index e90c4d2..ea48e6a 100644
+--- a/src/physics/gpu_swarm_physics.cpp
++++ b/src/physics/gpu_swarm_physics.cpp
+@@ -293,8 +293,18 @@ void GpuSwarmPhysics::build_and_upload_meshes(const VkContext& ctx) {
+     std::vector<SwarmVertex> verts;
+     std::vector<uint32_t> inds;
+
+-    // Mesh 0: Faceted rocky asteroid (icosphere level 1 = 42 verts, 80 tris)
+-    append_icosphere(1, verts, inds, asteroid_vertex_offset_, asteroid_first_index_, asteroid_index_count_);
++
++    asteroid_vertex_offset_=asteroid_first_index_=0;
++    for(int k=0;k<3;++k) for(float sign:{-1.f,1.f}){
++        glm::vec3 n(0),u(0);
++        n[k]=sign;
++        u[(k+1)%3]=1;
++        auto v=glm::cross(n,u);
++        uint32_t base=verts.size();
++        for(auto point:{n-u-v,n+u-v,n+u+v,n-u+v}) verts.push_back({point,n});
++        for(int i:{0,1,2,2,3,0}) inds.push_back(base+i);
++    }
++    asteroid_index_count_=inds.size();
+
+     // Mesh 1: Central planetoid (icosphere level 3 = 642 verts, 1,280 tris)
+     append_icosphere(3, verts, inds, planet_vertex_offset_, planet_first_index_, planet_index_count_);
+@@ -624,7 +634,7 @@ void GpuSwarmPhysics::record_compute(VkCommandBuffer cmd, const VkContext& ctx,
+
+     SwarmComputePush pc{};
+     pc.planet_center_rad = glm::vec4(params.planet_center, std::max(params.planet_radius, 0.1f));
+-    pc.gravity_dt        = glm::vec4(params.gm, std::max(params.softening, 0.1f), dt_substep, inv_cell_size);
++    pc.gravity_dt        = glm::vec4(params.gm, params.softening, dt_substep, inv_cell_size);
+     pc.physics_params    = glm::vec4(
+         std::clamp(params.restitution, 0.0f, 1.0f),
+         std::clamp(params.planet_restitution, 0.0f, 1.0f),
+diff --git a/src/rhi/gpu_profiler.cpp b/src/rhi/gpu_profiler.cpp
+index c32634e..c863c03 100644
+--- a/src/rhi/gpu_profiler.cpp
++++ b/src/rhi/gpu_profiler.cpp
+@@ -77,7 +77,7 @@ void GpuProfiler::begin_frame(const VkContext& ctx, VkCommandBuffer cmd, uint32_
+ uint32_t GpuProfiler::begin_scope(VkCommandBuffer cmd, uint32_t frame_slot, const char* name) {
+     if (query_cursor_[frame_slot] + 2 > kQueriesPerFrame) return UINT32_MAX;
+     uint32_t q_start = query_cursor_[frame_slot]++;
+-    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, pools_[frame_slot], q_start);
++    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pools_[frame_slot], q_start);
+
+     uint32_t id = static_cast<uint32_t>(frame_scopes_[frame_slot].size());
+     frame_scopes_[frame_slot].push_back({name, q_start, 0, false});
+@@ -90,7 +90,7 @@ void GpuProfiler::end_scope(VkCommandBuffer cmd, uint32_t frame_slot, uint32_t s
+     if (query_cursor_[frame_slot] >= kQueriesPerFrame) return;
+
+     uint32_t q_end = query_cursor_[frame_slot]++;
+-    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, pools_[frame_slot], q_end);
++    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pools_[frame_slot], q_end);
+     frame_scopes_[frame_slot][scope_id].end_query = q_end;
+     frame_scopes_[frame_slot][scope_id].closed = true;
+ }
+diff --git a/src/rhi/vk_context.cpp b/src/rhi/vk_context.cpp
+index ed90e18..2f566b2 100644
+--- a/src/rhi/vk_context.cpp
++++ b/src/rhi/vk_context.cpp
+@@ -525,14 +525,14 @@ void VkContext::create_swapchain(uint32_t width, uint32_t height) {
+     VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+     if (!vsync_) {
+         for (auto m : modes) {
+-            if (m == VK_PRESENT_MODE_MAILBOX_KHR) {
++            if (m == VK_PRESENT_MODE_IMMEDIATE_KHR) {
+                 present_mode = m;
+                 break;
+             }
+         }
+         if (present_mode == VK_PRESENT_MODE_FIFO_KHR) {
+             for (auto m : modes) {
+-                if (m == VK_PRESENT_MODE_IMMEDIATE_KHR) {
++                if (m == VK_PRESENT_MODE_MAILBOX_KHR) {
+                     present_mode = m;
+                     break;
+                 }
+@@ -583,6 +583,7 @@ void VkContext::create_swapchain(uint32_t width, uint32_t height) {
+     ci.preTransform = caps.currentTransform;
+     ci.compositeAlpha = composite_alpha;
+     ci.presentMode = present_mode;
++    CL_INFO("VK", "Present mode %d",int(present_mode));
+     ci.clipped = VK_TRUE;
+
+     VK_CHECK(vkCreateSwapchainKHR(device_, &ci, nullptr, &swapchain_));

@@ -1,0 +1,45 @@
+--- a/src/project_runner.rs
++++ b/src/project_runner.rs
+@@ -5878,6 +5878,7 @@
+                             "{}",
+                             crate::project::bench_line(lengths, work, passes)
+                         );
++                        let w = self.window.windows.get_primary_window().unwrap(); eprintln!("extent {:?} fullscreen {:?}",w.inner_size(),w.fullscreen().is_some());
+                         event_loop.exit();
+                         return;
+                     }
+@@ -5894,7 +5895,7 @@
+                     self.runtime.world_mut(),
+                     delta,
+                 );
+-                let updated = self.runtime.update(delta);
++                let _ = delta; let updated = self.runtime.update(std::time::Duration::from_secs_f64(1.0/60.0));
+                 let update_time = update_start.elapsed();
+                 self.perf_spent[0] += update_time;
+                 if let Ok(report) = &updated {
+@@ -5905,6 +5906,7 @@
+                         .physics;
+                     self.perf_fixed.0 += cpu;
+                     self.perf_fixed.1 += u64::from(report.fixed_steps);
++                    assert_eq!(report.fixed_steps,1);
+                 }
+                 if let Err(error) = updated {
+                     eprintln!("runtime update failed: {error}");
+--- a/src/rendering/scene_renderer.rs
++++ b/src/rendering/scene_renderer.rs
+@@ -3109,6 +3109,7 @@
+                 .flatten()
+             {
+                 self.physics_tick_totals.0 += time;
++                assert_eq!(pending.physics_ticks,1);
+                 self.physics_tick_totals.1 += pending.physics_ticks;
+             }
+             self.gpu_part_times =
+@@ -9867,6 +9868,7 @@
+
+         let mut states =
+             Vec::with_capacity(render_world.gpu_physics.len().max(1));
++        eprintln!("GPU bodies {}",render_world.gpu_physics.len());
+         let mut instructions = Vec::new();
+         let mut rules = Vec::new();
+         let mut shapes = Vec::with_capacity(states.capacity());

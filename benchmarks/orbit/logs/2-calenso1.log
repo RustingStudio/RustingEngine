@@ -1,0 +1,18 @@
+[INFO][SDL] Detected 2 monitor(s); targeting monitor #2 ('AOC 27G2ZNE [redacted] (DP-2)')
+[INFO][SDL] Created SDL3 window (948x1009 pixels) at (1940,20)
+[INFO][VK] Enumerated 1 Vulkan GPU(s):
+[INFO][VK]   [0] NVIDIA GeForce RTX 3060 (Discrete, Vulkan 1.4.357)
+[INFO][VK] Next-Gen GPU Silicon: MeshShader=ON | RayQueryRT=ON | FP16=ON | AsyncCompute=ON
+[INFO][VK] Present mode 0
+[INFO][VK] Initialized Vulkan 1.3 on 'NVIDIA GeForce RTX 3060' (948x1009, validation=OFF, vsync=OFF)
+[INFO][AUDIO] AudioSystem initialized in silent/muted mode (audio output stream skipped)
+[INFO][ENGINE] Attaching minimal-world direct game layer: '10k GPU Asteroid Collision Benchmark'
+[INFO][SWARM] Initialized GPU Swarm Physics (max=65536 bodies, 65536x8 hash grid, 8.28 MB VRAM, asteroid=12 tris, planet=1280 tris)
+[INFO][ASTEROID] Spawned 10000 colliding asteroids (mode=Inward Pull Orbit, GM=22000, substeps=1)
+[INFO][VK] Present mode 0
+[INFO][VK] Present mode 0
+ORBIT 1920x1080 frames=1200 seconds=0.18977285 physics_ms=0.03772800
+[INFO][BENCH] DirectMode | 1260 frames in 0.210 s (avg 6009.3 FPS, Frame 0.166 ms, GPU 0.112 ms, VRAM 17 MB) on 'NVIDIA GeForce RTX 3060'
+[INFO][BENCH]   Pass GPU Swarm Physics      : 0.038 ms
+[INFO][BENCH]   Pass Direct Scene Render    : 0.074 ms
+[INFO][ASTEROID] Final GPU Collision Stats: bodies=10000 | sphere_contacts=15/step | planet_hits=1/step | cell_overflows=0

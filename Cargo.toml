@@ -169,3 +169,8 @@ path = "src/examples/render_bench.rs"
 name = "lorenz_butterfly"
 path = "src/examples/lorenz_butterfly.rs"
 required-features = ["window"]
+
+[[example]]
+name = "orbit_swarm"
+path = "src/examples/orbit_swarm.rs"
+required-features = ["window"]
